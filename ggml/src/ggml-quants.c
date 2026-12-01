@@ -5931,6 +5931,11 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I64:
             // nothing to validate
             break;
+        case GGML_TYPE_TURBO3_0:
+        case GGML_TYPE_TURBO4_0:
+        case GGML_TYPE_TURBO2_0:
+            // TurboQuant KV types: no scalar-domain validation
+            break;
         default:
             {
                 fprintf(stderr, "%s: invalid type %d\n", __func__, type);
