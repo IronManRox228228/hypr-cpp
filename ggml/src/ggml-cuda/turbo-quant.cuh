@@ -314,6 +314,29 @@ static __constant__ float TURBO_CENTROIDS_4BIT[16] = {
      0.111036f,  0.143016f,  0.182877f,  0.241529f
 };
 
+// FA decode centroid table in shared memory: [0,4) turbo2, [4,12) turbo3, [12,28) turbo4.
+// The constant-memory tables above serialize when lanes use different indices; shared
+// memory does not (the entries sit in different banks). Kernels call turbo_fa_ctab_init first.
+static __device__ __forceinline__ float * turbo_fa_ctab() {
+    __shared__ float t[28];
+    return t;
+}
+
+static __device__ __forceinline__ void turbo_fa_ctab_init(const int tid) {
+    float * t = turbo_fa_ctab();
+    if (tid < 4) {
+        t[tid] = TURBO_CENTROIDS_2BIT[tid];
+    } else if (tid < 12) {
+        t[tid] = TURBO_CENTROIDS_3BIT[tid - 4];
+    } else if (tid < 28) {
+        t[tid] = TURBO_CENTROIDS_4BIT[tid - 12];
+    }
+}
+
+static __device__ __forceinline__ float turbo2_centroid(const int idx) { return turbo_fa_ctab()[ 0 + idx]; }
+static __device__ __forceinline__ float turbo3_centroid(const int idx) { return turbo_fa_ctab()[ 4 + idx]; }
+static __device__ __forceinline__ float turbo4_centroid(const int idx) { return turbo_fa_ctab()[12 + idx]; }
+
 // ---- Midpoints for nearest 4-bit centroid lookup ----
 
 static __constant__ float TURBO_MID_4BIT[15] = {

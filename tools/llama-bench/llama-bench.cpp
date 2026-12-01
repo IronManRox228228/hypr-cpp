@@ -521,6 +521,15 @@ static ggml_type ggml_type_from_name(const std::string & s) {
     if (s == "pq2_0m") {
         return GGML_TYPE_PQ2_0M;
     }
+    if (s == "turbo2") {
+        return GGML_TYPE_TURBO2_0;
+    }
+    if (s == "turbo3") {
+        return GGML_TYPE_TURBO3_0;
+    }
+    if (s == "turbo4") {
+        return GGML_TYPE_TURBO4_0;
+    }
 
     return GGML_TYPE_COUNT;
 }

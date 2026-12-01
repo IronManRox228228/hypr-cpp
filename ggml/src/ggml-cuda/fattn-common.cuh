@@ -429,8 +429,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo3_0(
             const uint8_t idx1   = ((qs_byte >> (shift+2)) & 0x3) | (((sgn_byte >> (j0 % 8 + 1)) & 0x1) << 2);
 
             float2 kv;
-            kv.x = TURBO_CENTROIDS_3BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_3BIT[idx1] * norm;
+            kv.x = turbo3_centroid(idx0) * norm;
+            kv.y = turbo3_centroid(idx1) * norm;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
@@ -478,8 +478,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo2_0(
             const uint8_t idx1   = (qs_byte >> (shift+2)) & 0x3;
 
             float2 kv;
-            kv.x = TURBO_CENTROIDS_2BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_2BIT[idx1] * norm;
+            kv.x = turbo2_centroid(idx0) * norm;
+            kv.y = turbo2_centroid(idx1) * norm;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
@@ -527,8 +527,8 @@ static __device__ __forceinline__ float vec_dot_fattn_vec_KQ_turbo4_0(
             const uint8_t idx1 = (qs_byte >> 4) & 0xF;    // high nibble = j0+1
 
             float2 kv;
-            kv.x = TURBO_CENTROIDS_4BIT[idx0] * norm;
-            kv.y = TURBO_CENTROIDS_4BIT[idx1] * norm;
+            kv.x = turbo4_centroid(idx0) * norm;
+            kv.y = turbo4_centroid(idx1) * norm;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 qv = ((const half2 *) Q_v)[k_KQ_0/nthreads + k_KQ_1];
@@ -900,20 +900,20 @@ static __device__ __forceinline__ void dequantize_V_turbo3_0(const void * __rest
 #ifdef FP16_AVAILABLE
         if constexpr (std::is_same_v<T, half>) {
             ((half2 *) dst)[0] = make_half2(
-                __float2half(TURBO_CENTROIDS_3BIT[idx0] * norm),
-                __float2half(TURBO_CENTROIDS_3BIT[idx1] * norm));
+                __float2half(turbo3_centroid(idx0) * norm),
+                __float2half(turbo3_centroid(idx1) * norm));
             ((half2 *) dst)[1] = make_half2(
-                __float2half(TURBO_CENTROIDS_3BIT[idx2] * norm),
-                __float2half(TURBO_CENTROIDS_3BIT[idx3] * norm));
+                __float2half(turbo3_centroid(idx2) * norm),
+                __float2half(turbo3_centroid(idx3) * norm));
         } else
 #endif // FP16_AVAILABLE
         if constexpr (std::is_same_v<T, float>) {
             ((float2 *) dst)[0] = make_float2(
-                TURBO_CENTROIDS_3BIT[idx0] * norm,
-                TURBO_CENTROIDS_3BIT[idx1] * norm);
+                turbo3_centroid(idx0) * norm,
+                turbo3_centroid(idx1) * norm);
             ((float2 *) dst)[1] = make_float2(
-                TURBO_CENTROIDS_3BIT[idx2] * norm,
-                TURBO_CENTROIDS_3BIT[idx3] * norm);
+                turbo3_centroid(idx2) * norm,
+                turbo3_centroid(idx3) * norm);
         } else {
             static_assert(std::is_same_v<T, void>, "unsupported type");
         }
@@ -956,20 +956,20 @@ static __device__ __forceinline__ void dequantize_V_turbo2_0(const void * __rest
 #ifdef FP16_AVAILABLE
         if constexpr (std::is_same_v<T, half>) {
             ((half2 *) dst)[0] = make_half2(
-                __float2half(TURBO_CENTROIDS_2BIT[idx0] * norm),
-                __float2half(TURBO_CENTROIDS_2BIT[idx1] * norm));
+                __float2half(turbo2_centroid(idx0) * norm),
+                __float2half(turbo2_centroid(idx1) * norm));
             ((half2 *) dst)[1] = make_half2(
-                __float2half(TURBO_CENTROIDS_2BIT[idx2] * norm),
-                __float2half(TURBO_CENTROIDS_2BIT[idx3] * norm));
+                __float2half(turbo2_centroid(idx2) * norm),
+                __float2half(turbo2_centroid(idx3) * norm));
         } else
 #endif // FP16_AVAILABLE
         if constexpr (std::is_same_v<T, float>) {
             ((float2 *) dst)[0] = make_float2(
-                TURBO_CENTROIDS_2BIT[idx0] * norm,
-                TURBO_CENTROIDS_2BIT[idx1] * norm);
+                turbo2_centroid(idx0) * norm,
+                turbo2_centroid(idx1) * norm);
             ((float2 *) dst)[1] = make_float2(
-                TURBO_CENTROIDS_2BIT[idx2] * norm,
-                TURBO_CENTROIDS_2BIT[idx3] * norm);
+                turbo2_centroid(idx2) * norm,
+                turbo2_centroid(idx3) * norm);
         } else {
             static_assert(std::is_same_v<T, void>, "unsupported type");
         }
@@ -1016,20 +1016,20 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
 #ifdef FP16_AVAILABLE
         if constexpr (std::is_same_v<T, half>) {
             ((half2 *) dst)[0] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx0] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx1] * norm));
+                __float2half(turbo4_centroid(idx0) * norm),
+                __float2half(turbo4_centroid(idx1) * norm));
             ((half2 *) dst)[1] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx2] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx3] * norm));
+                __float2half(turbo4_centroid(idx2) * norm),
+                __float2half(turbo4_centroid(idx3) * norm));
         } else
 #endif // FP16_AVAILABLE
         if constexpr (std::is_same_v<T, float>) {
             ((float2 *) dst)[0] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx0] * norm,
-                TURBO_CENTROIDS_4BIT[idx1] * norm);
+                turbo4_centroid(idx0) * norm,
+                turbo4_centroid(idx1) * norm);
             ((float2 *) dst)[1] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx2] * norm,
-                TURBO_CENTROIDS_4BIT[idx3] * norm);
+                turbo4_centroid(idx2) * norm,
+                turbo4_centroid(idx3) * norm);
         } else {
             static_assert(std::is_same_v<T, void>, "unsupported type");
         }
@@ -1053,32 +1053,32 @@ static __device__ __forceinline__ void dequantize_V_turbo4_0(const void * __rest
 #ifdef FP16_AVAILABLE
         if constexpr (std::is_same_v<T, half>) {
             ((half2 *) dst)[0] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx0] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx1] * norm));
+                __float2half(turbo4_centroid(idx0) * norm),
+                __float2half(turbo4_centroid(idx1) * norm));
             ((half2 *) dst)[1] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx2] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx3] * norm));
+                __float2half(turbo4_centroid(idx2) * norm),
+                __float2half(turbo4_centroid(idx3) * norm));
             ((half2 *) dst)[2] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx4] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx5] * norm));
+                __float2half(turbo4_centroid(idx4) * norm),
+                __float2half(turbo4_centroid(idx5) * norm));
             ((half2 *) dst)[3] = make_half2(
-                __float2half(TURBO_CENTROIDS_4BIT[idx6] * norm),
-                __float2half(TURBO_CENTROIDS_4BIT[idx7] * norm));
+                __float2half(turbo4_centroid(idx6) * norm),
+                __float2half(turbo4_centroid(idx7) * norm));
         } else
 #endif // FP16_AVAILABLE
         if constexpr (std::is_same_v<T, float>) {
             ((float2 *) dst)[0] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx0] * norm,
-                TURBO_CENTROIDS_4BIT[idx1] * norm);
+                turbo4_centroid(idx0) * norm,
+                turbo4_centroid(idx1) * norm);
             ((float2 *) dst)[1] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx2] * norm,
-                TURBO_CENTROIDS_4BIT[idx3] * norm);
+                turbo4_centroid(idx2) * norm,
+                turbo4_centroid(idx3) * norm);
             ((float2 *) dst)[2] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx4] * norm,
-                TURBO_CENTROIDS_4BIT[idx5] * norm);
+                turbo4_centroid(idx4) * norm,
+                turbo4_centroid(idx5) * norm);
             ((float2 *) dst)[3] = make_float2(
-                TURBO_CENTROIDS_4BIT[idx6] * norm,
-                TURBO_CENTROIDS_4BIT[idx7] * norm);
+                turbo4_centroid(idx6) * norm,
+                turbo4_centroid(idx7) * norm);
         } else {
             static_assert(std::is_same_v<T, void>, "unsupported type");
         }

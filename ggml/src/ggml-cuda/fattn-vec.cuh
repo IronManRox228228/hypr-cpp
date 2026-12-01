@@ -17,8 +17,6 @@ static constexpr __device__ int ggml_cuda_fattn_vec_get_nthreads_device() {
 #pragma clang diagnostic ignored "-Wpass-failed"
 #endif // __clang__
 template<int D, int ncols, ggml_type type_K, ggml_type type_V, bool use_logit_softcap> // D == head size
-// minBlocksPerSM=1 matches upstream plain f16 decode (poolside board). minBlocks=2 was a
-// turbo-path occupancy nudge that can regress f16/f16 TG on GB10 (~1% decode).
 __launch_bounds__(ggml_cuda_fattn_vec_get_nthreads_device(), 1)
 static __global__ void flash_attn_ext_vec(
         const char * Q_ptr,
@@ -54,7 +52,7 @@ static __global__ void flash_attn_ext_vec(
     float2     * GGML_CUDA_RESTRICT dst_meta = dst_meta_ptr;
 
     // Skip unused kernel variants for faster compilation:
-    if (use_logit_softcap && !(D == 128 || D == 256 || D == 512)) {
+    if (use_logit_softcap && !(D == 128 || D == 256)) {
         GGML_UNUSED_VARS(Q, K, V, mask, sinks, KV_max, dst, dst_meta, scale,
             max_bias, m0, m1, n_head_log2, logit_softcap,
             ne00, ne01, ne02, ne03,
@@ -75,8 +73,7 @@ static __global__ void flash_attn_ext_vec(
 
 #ifdef GGML_USE_HIP
 #ifdef RDNA
-    // nthreads_KQ=2 at D=512 exceeds the 256-VGPR limit on RDNA4 (wave32).
-    constexpr int nthreads_KQ_q = (D >= 512) ? 4 : 2;
+    constexpr int nthreads_KQ_q = 2;
 #else
     constexpr int nthreads_KQ_q = 4;
 #endif // RDNA
@@ -87,38 +84,19 @@ static __global__ void flash_attn_ext_vec(
 #endif // GGML_USE_HIP
 
     constexpr int nthreads    = ggml_cuda_fattn_vec_get_nthreads_device();
-    // Turbo3 uses the float Q path (like f16/bf16), not q8_1 integer path
+    // turbo K/V use the float Q path like f16/bf16, not the q8_1 path
     constexpr bool K_is_unquantized = (type_K == GGML_TYPE_F16 || type_K == GGML_TYPE_BF16 || type_K == GGML_TYPE_TURBO3_0 || type_K == GGML_TYPE_TURBO2_0 || type_K == GGML_TYPE_TURBO4_0);
     constexpr bool V_is_unquantized = (type_V == GGML_TYPE_F16 || type_V == GGML_TYPE_BF16 || type_V == GGML_TYPE_TURBO3_0 || type_V == GGML_TYPE_TURBO2_0 || type_V == GGML_TYPE_TURBO4_0);
     constexpr bool K_is_turbo = (type_K == GGML_TYPE_TURBO3_0 || type_K == GGML_TYPE_TURBO2_0 || type_K == GGML_TYPE_TURBO4_0);
-    // Turbo KQ dot does byte extraction + centroid lookup + scalar mul, not vectorized f16 loads.
-    // nthreads_KQ=1: each thread computes a full KQ product alone - eliminates warp_reduce_sum
-    // shuffle and halves KQ loop iterations. Each thread holds full Q vector in registers.
-    //
-    // That last property is what makes it unaffordable in general: Q_reg below is
-    // [ncols][(D/2)/nthreads_KQ], so at nthreads_KQ=1 the per-lane Q working set is the whole
-    // Q vector. Measured spill for turbo K (issue #294): ~4.3 KB/lane at ncols=2 on SM 86,
-    // 295-786 VGPRs across CDNA/RDNA2/RDNA3/RDNA4, at both hsk=128 and hsk=256.
-    //
-    // The shared-memory LUT paths below are the exception. They compute the full D-length dot
-    // per lane with no nthreads_KQ striding and never call warp_reduce_sum, so they structurally
-    // require nthreads_KQ==1; raising it there makes every lane redundantly recompute the whole
-    // dot (correct, but measured at -12.6% / -31.1% turbo2 decode at 8K / 32K on SM 86).
-    // Those same shapes are also the ones that do not spill. So the split is gated on the LUT
-    // being inactive rather than on D: keep 1 exactly where the LUT runs, split everywhere else.
-    //
-    // Kept in sync with n_centroids_lut below; turbo4 never gets a LUT (shmem budget).
-    constexpr bool turbo_lut_active = (ncols == 1) && (D <= 256) &&
+    // turbo K: one thread per KQ dot where the shared-memory LUT runs (ncols 1, D <= 256);
+    // elsewhere split like f16, since a full Q per lane spills registers.
+    constexpr bool turbo_lut_active = false && (ncols == 1) && (D <= 256) &&
         (type_K == GGML_TYPE_TURBO3_0 || type_K == GGML_TYPE_TURBO2_0);
     constexpr int nthreads_KQ = K_is_turbo ? (turbo_lut_active ? 1 : 128 / cpy_nb)
                                            : (K_is_unquantized ? 128 / cpy_nb : nthreads_KQ_q);
     constexpr bool V_is_turbo = (type_V == GGML_TYPE_TURBO3_0 || type_V == GGML_TYPE_TURBO2_0 || type_V == GGML_TYPE_TURBO4_0);
-    // Turbo V dequant is scalar (byte extract + LUT), not vectorized loads.
-    // Halve nthreads_V to double V_cols_per_iter (process 2 V rows per loop iteration),
-    // reducing loop overhead and improving ILP in the V aggregation phase.
-    // Eighth nthreads_V for turbo: V_cols_per_iter goes from 4->8, processing 8 V positions
-    // per outer loop iteration. Halves outer loop count again, more ILP from concurrent V rows.
-    constexpr int nthreads_V  = V_is_unquantized ? (V_is_turbo ? (nthreads_V_q / 8 < 1 ? 1 : nthreads_V_q / 8) : 128 / cpy_nb) : nthreads_V_q;
+    // turbo V: same layout as the q types, so one row is spread over the warp (coalesced)
+    constexpr int nthreads_V  = V_is_turbo ? nthreads_V_q : (V_is_unquantized ? 128 / cpy_nb : nthreads_V_q);
 
     static_assert(WARP_SIZE % nthreads_KQ == 0, "bad nthreads_K");
     static_assert(WARP_SIZE % nthreads_V  == 0, "bad nthreads_V");
@@ -155,6 +133,11 @@ static __global__ void flash_attn_ext_vec(
     static_assert(D % (2*WARP_SIZE) == 0, "D not divisible by 2*WARP_SIZE == 64.");
     constexpr int nwarps = nthreads / WARP_SIZE;
     const int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
+
+    if constexpr (K_is_turbo || V_is_turbo) {
+        turbo_fa_ctab_init(tid);
+        __syncthreads();
+    }
     __builtin_assume(tid < nthreads);
 
     constexpr int ne_KQ      = ncols*D;
@@ -175,14 +158,6 @@ static __global__ void flash_attn_ext_vec(
                                     (type_K == GGML_TYPE_TURBO3_0) ? 8 : 4;
     constexpr int lut_stride = n_centroids_lut > 0 ? n_centroids_lut + 1 : 1;
     __shared__ half turbo_lut[n_centroids_lut > 0 ? D : 1][lut_stride];
-
-    // Sparse V: skip V dequant for positions with negligible attention weights.
-    // At long context, most V positions contribute < 1e-6 to the output - skipping
-    // their dequant saves significant compute (especially for quantized V types).
-    constexpr float sparse_v_threshold_f = 1e-6f;
-#ifdef V_DOT2_F32_F16_AVAILABLE
-    const     half  sparse_v_threshold_h = __float2half(sparse_v_threshold_f);
-#endif
 
     float KQ_max[ncols];
     float KQ_sum[ncols];
@@ -406,10 +381,10 @@ static __global__ void flash_attn_ext_vec(
             for (int offset = nthreads_KQ; offset < WARP_SIZE; offset <<= 1) {
                 KQ_max_new[j] = fmaxf(KQ_max_new[j], __shfl_xor_sync(0xFFFFFFFF, KQ_max_new[j], offset, WARP_SIZE));
             }
-            const float KQ_max_scale = __expf(KQ_max[j] - KQ_max_new[j]);
+            const float KQ_max_scale = expf(KQ_max[j] - KQ_max_new[j]);
             KQ_max[j] = KQ_max_new[j];
 
-            KQ_reg[j] = __expf(KQ_reg[j] - KQ_max[j]);
+            KQ_reg[j] = expf(KQ_reg[j] - KQ_max[j]);
             KQ_sum[j] = KQ_sum[j]*KQ_max_scale + KQ_reg[j];
             if constexpr (!V_is_turbo) { KQ[j*nthreads + tid] = KQ_reg[j]; }
 
@@ -448,19 +423,6 @@ static __global__ void flash_attn_ext_vec(
                 }
             }
 
-            // Sparse V: skip V dequant if all attention weights for this position are negligible.
-            // Compiled out for unquantized V (f16/bf16/turbo): at short decode depth the
-            // threshold almost never fires, so the branch is pure overhead and regresses
-            // plain f16/f16 TG vs upstream. Keep for quantized V only.
-            if constexpr (!V_is_unquantized) {
-                bool dominated = true;
-#pragma unroll
-                for (int j = 0; j < ncols; ++j) {
-                    if (__hgt(__low2half(KQ_k[j]), sparse_v_threshold_h)) { dominated = false; break; }
-                }
-                if (dominated) { continue; }
-            }
-
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
                 half2 tmp[V_rows_per_thread/2];
@@ -495,135 +457,17 @@ static __global__ void flash_attn_ext_vec(
                 }
             }
 
-            // Sparse V: quantized V only - see half2 path comment above.
-            if constexpr (!V_is_unquantized) {
-                bool dominated = true;
 #pragma unroll
-                for (int j = 0; j < ncols; ++j) {
-                    if (KQ_k[j] >= sparse_v_threshold_f) { dominated = false; break; }
-                }
-                if (dominated) { continue; }
-            }
-
-            // Turbo V path: precompute scaled centroids once per block to eliminate
-            // per-element norm multiply.  centroid[idx]*norm is computed 8/4/16 times
-            // (once per centroid) instead of D times (once per element).
-            if constexpr (type_V == GGML_TYPE_TURBO3_0) {
-                const block_turbo3_0 * vb = (const block_turbo3_0 *)(V + k*nb21);
-                int prev_ib = -1;
-                float sc[8];
-
+            for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
+                float2 tmp[V_rows_per_thread/2];
+                dequantize_V(V + k*nb21, tmp,
+                    2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
 #pragma unroll
-                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                    const int i0 = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*V_rows_per_thread;
-                    const int ib = i0 / QK_TURBO3;
-                    const int j0 = i0 % QK_TURBO3;
-
-                    if (ib != prev_ib) {
-                        prev_ib = ib;
-                        const float norm = __half2float(vb[ib].norm);
-#pragma unroll
-                        for (int c = 0; c < 8; ++c) { sc[c] = TURBO_CENTROIDS_3BIT[c] * norm; }
-                    }
-
-                    const uint8_t qs_byte  = vb[ib].qs[j0 / 4];
-                    const uint8_t sgn_byte = vb[ib].signs[j0 / 8];
-                    const int     shift_s  = j0 % 8;
-
-                    const uint8_t idx0 = ((qs_byte >> 0) & 0x3) | (((sgn_byte >> (shift_s+0)) & 0x1) << 2);
-                    const uint8_t idx1 = ((qs_byte >> 2) & 0x3) | (((sgn_byte >> (shift_s+1)) & 0x1) << 2);
-                    const uint8_t idx2 = ((qs_byte >> 4) & 0x3) | (((sgn_byte >> (shift_s+2)) & 0x1) << 2);
-                    const uint8_t idx3 = ((qs_byte >> 6) & 0x3) | (((sgn_byte >> (shift_s+3)) & 0x1) << 2);
-
+                for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
 #pragma unroll
                     for (int j = 0; j < ncols; ++j) {
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].x += sc[idx0]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].y += sc[idx1]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].x += sc[idx2]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].y += sc[idx3]*KQ_k[j];
-                    }
-                }
-            } else if constexpr (type_V == GGML_TYPE_TURBO2_0) {
-                const block_turbo2_0 * vb = (const block_turbo2_0 *)(V + k*nb21);
-                int prev_ib = -1;
-                float sc[4];
-
-#pragma unroll
-                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                    const int i0 = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*V_rows_per_thread;
-                    const int ib = i0 / QK_TURBO2;
-                    const int j0 = i0 % QK_TURBO2;
-
-                    if (ib != prev_ib) {
-                        prev_ib = ib;
-                        const float norm = __half2float(vb[ib].norm);
-#pragma unroll
-                        for (int c = 0; c < 4; ++c) { sc[c] = TURBO_CENTROIDS_2BIT[c] * norm; }
-                    }
-
-                    const uint8_t qs_byte = vb[ib].qs[j0 / 4];
-
-                    const uint8_t idx0 = (qs_byte >> 0) & 0x3;
-                    const uint8_t idx1 = (qs_byte >> 2) & 0x3;
-                    const uint8_t idx2 = (qs_byte >> 4) & 0x3;
-                    const uint8_t idx3 = (qs_byte >> 6) & 0x3;
-
-#pragma unroll
-                    for (int j = 0; j < ncols; ++j) {
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].x += sc[idx0]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].y += sc[idx1]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].x += sc[idx2]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].y += sc[idx3]*KQ_k[j];
-                    }
-                }
-            } else if constexpr (type_V == GGML_TYPE_TURBO4_0) {
-                static_assert(V_rows_per_thread == 4);
-                const block_turbo4_0 * vb = (const block_turbo4_0 *)(V + k*nb21);
-                int prev_ib = -1;
-                float sc[16];
-
-#pragma unroll
-                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                    const int i0 = 2*i_VKQ_0 + (threadIdx.x % nthreads_V)*V_rows_per_thread;
-                    const int ib = i0 / QK_TURBO4;
-                    const int j0 = i0 % QK_TURBO4;
-
-                    if (ib != prev_ib) {
-                        prev_ib = ib;
-                        const float norm = __half2float(vb[ib].norm);
-#pragma unroll
-                        for (int c = 0; c < 16; ++c) { sc[c] = TURBO_CENTROIDS_4BIT[c] * norm; }
-                    }
-
-                    const uint8_t qs_byte0 = vb[ib].qs[j0 / 2];
-                    const uint8_t qs_byte1 = vb[ib].qs[j0 / 2 + 1];
-
-                    const uint8_t idx0 = (qs_byte0 >> 0) & 0xF;
-                    const uint8_t idx1 = (qs_byte0 >> 4) & 0xF;
-                    const uint8_t idx2 = (qs_byte1 >> 0) & 0xF;
-                    const uint8_t idx3 = (qs_byte1 >> 4) & 0xF;
-
-#pragma unroll
-                    for (int j = 0; j < ncols; ++j) {
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].x += sc[idx0]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 0].y += sc[idx1]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].x += sc[idx2]*KQ_k[j];
-                        VKQ[j][i_VKQ_0/nthreads_V + 1].y += sc[idx3]*KQ_k[j];
-                    }
-                }
-            } else {
-#pragma unroll
-                for (int i_VKQ_0 = 0; i_VKQ_0 < D/2; i_VKQ_0 += nthreads_V*V_rows_per_thread/2) {
-                    float2 tmp[V_rows_per_thread/2];
-                    dequantize_V(V + k*nb21, tmp,
-                        2*i_VKQ_0 + (nthreads_V == WARP_SIZE ? threadIdx.x : threadIdx.x % nthreads_V)*V_rows_per_thread);
-#pragma unroll
-                    for (int i_VKQ_1 = 0; i_VKQ_1 < V_rows_per_thread/2; ++i_VKQ_1) {
-#pragma unroll
-                        for (int j = 0; j < ncols; ++j) {
-                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
-                            VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
-                        }
+                        VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].x += tmp[i_VKQ_1].x*KQ_k[j];
+                        VKQ[j][i_VKQ_0/nthreads_V + i_VKQ_1].y += tmp[i_VKQ_1].y*KQ_k[j];
                     }
                 }
             }
@@ -645,10 +489,10 @@ static __global__ void flash_attn_ext_vec(
             }
 
             const float kqmax_new_j = fmaxf(sink, KQ_max[j]);
-            const float KQ_max_scale = __expf(KQ_max[j] - kqmax_new_j);
+            const float KQ_max_scale = expf(KQ_max[j] - kqmax_new_j);
             KQ_max[j] = kqmax_new_j;
 
-            KQ_sum[j] = KQ_sum[j]*KQ_max_scale + (threadIdx.x == 0 ? __expf(sink - KQ_max[j]) : 0.0f);
+            KQ_sum[j] = KQ_sum[j]*KQ_max_scale + (threadIdx.x == 0 ? expf(sink - KQ_max[j]) : 0.0f);
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
             const half2 KQ_max_scale_h2 = make_half2(KQ_max_scale, KQ_max_scale);
@@ -694,7 +538,7 @@ static __global__ void flash_attn_ext_vec(
 
         float kqmax_new = KQ_max_shared[j_VKQ][threadIdx.x];
         kqmax_new = warp_reduce_max(kqmax_new);
-        const float kqmax_scale = __expf(KQ_max[j_VKQ] - kqmax_new);
+        const float kqmax_scale = expf(KQ_max[j_VKQ] - kqmax_new);
         KQ_max[j_VKQ] = kqmax_new;
 
 #ifdef V_DOT2_F32_F16_AVAILABLE
@@ -785,78 +629,6 @@ static __global__ void flash_attn_ext_vec(
 #pragma clang diagnostic pop
 #endif // __clang__
 
-template<int D, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
-void ggml_cuda_flash_attn_ext_vec_partial_case_impl(
-        ggml_backend_cuda_context & ctx,
-        ggml_tensor * dst,
-        float * partial_dst,
-        float2 * partial_meta,
-        int nparts) {
-    const ggml_tensor * Q = dst->src[0];
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
-    const ggml_tensor * mask = dst->src[3];
-
-    constexpr int ncols = 1;
-    constexpr int nthreads = 128;
-    constexpr int nwarps = nthreads/WARP_SIZE;
-    fattn_kernel_t kernel = flash_attn_ext_vec<D, ncols, type_K, type_V, use_logit_softcap>;
-
-    float scale = 1.0f;
-    float max_bias = 0.0f;
-    float logit_softcap = 0.0f;
-    memcpy(&scale,         (const float *) dst->op_params + 0, sizeof(float));
-    memcpy(&max_bias,      (const float *) dst->op_params + 1, sizeof(float));
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    if (logit_softcap != 0.0f) {
-        scale /= logit_softcap;
-    }
-
-    const uint32_t n_head = Q->ne[2];
-    const uint32_t n_head_log2 = 1u << uint32_t(floorf(log2f(float(n_head))));
-    const float m0 = powf(2.0f, -(max_bias       )/n_head_log2);
-    const float m1 = powf(2.0f, -(max_bias/2.0f)/n_head_log2);
-    const uint3 ne01 = init_fastdiv_values(Q->ne[1]);
-
-    const dim3 blocks(Q->ne[1], nparts, Q->ne[2]*Q->ne[3]);
-    const dim3 threads(WARP_SIZE, nwarps, 1);
-    const ggml_cuda_kernel_launch_params launch_params(blocks, threads, 0, ctx.stream());
-    ggml_cuda_kernel_launch(kernel, launch_params,
-        (const char *) Q->data,
-        (const char *) K->data,
-        (const char *) V->data,
-        mask ? (const char *) mask->data : nullptr,
-        nullptr,
-        nullptr,
-        partial_dst,
-        partial_meta,
-        scale, max_bias, m0, m1, n_head_log2, logit_softcap,
-        Q->ne[0], ne01, Q->ne[2], Q->ne[3], Q->nb[1], Q->nb[2], Q->nb[3],
-        K->ne[0], K->ne[1], K->ne[2], K->ne[3], K->nb[1], K->nb[2], K->nb[3],
-        V->nb[1], V->nb[2], V->nb[3],
-        mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,
-        mask ? mask->nb[1] : 0, mask ? mask->nb[2] : 0, mask ? mask->nb[3] : 0);
-    CUDA_CHECK(cudaGetLastError());
-}
-
-template<int D, ggml_type type_K, ggml_type type_V>
-void ggml_cuda_flash_attn_ext_vec_partial_case(
-        ggml_backend_cuda_context & ctx,
-        ggml_tensor * dst,
-        float * partial_dst,
-        float2 * partial_meta,
-        int nparts) {
-    float logit_softcap = 0.0f;
-    memcpy(&logit_softcap, (const float *) dst->op_params + 2, sizeof(float));
-    if (logit_softcap == 0.0f) {
-        ggml_cuda_flash_attn_ext_vec_partial_case_impl<
-            D, type_K, type_V, false>(ctx, dst, partial_dst, partial_meta, nparts);
-    } else {
-        ggml_cuda_flash_attn_ext_vec_partial_case_impl<
-            D, type_K, type_V, true>(ctx, dst, partial_dst, partial_meta, nparts);
-    }
-}
-
 template <int D, int cols_per_block, ggml_type type_K, ggml_type type_V, bool use_logit_softcap>
 void ggml_cuda_flash_attn_ext_vec_case_impl(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -900,45 +672,44 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
     }
 }
 
-template <ggml_type type_K, ggml_type type_V>
-void ggml_cuda_flash_attn_ext_vec_case_d512(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    // decode-only (ncols=1): ncols=2 would exceed the 256-VGPR limit on RDNA4.
-    const ggml_tensor * KQV = dst;
-    float logit_softcap;
-    memcpy(&logit_softcap, (const float *) KQV->op_params + 2, sizeof(float));
-    if (logit_softcap == 0.0f) {
-        ggml_cuda_flash_attn_ext_vec_case_impl<512, 1, type_K, type_V, false>(ctx, dst);
-    } else {
-        ggml_cuda_flash_attn_ext_vec_case_impl<512, 1, type_K, type_V, true>(ctx, dst);
-    }
-}
+#define DECL_FATTN_VEC_CASE(D, type_K, type_V)                              \
+    template void ggml_cuda_flash_attn_ext_vec_case                         \
+    <D, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst) \
 
-#define DECL_FATTN_VEC_CASE(D, type_K, type_V)                                      \
-    template void ggml_cuda_flash_attn_ext_vec_case                                 \
-    <D, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);         \
-    template void ggml_cuda_flash_attn_ext_vec_partial_case                         \
-    <D, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst,          \
-        float * partial_dst, float2 * partial_meta, int nparts)
+#define EXTERN_DECL_FATTN_VEC_CASES(D, type_K)             \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F16);  \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q4_0); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q4_1); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_0); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_1); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16); \
 
-#define EXTERN_DECL_FATTN_VEC_CASE(D, type_K, type_V)                               \
-    extern template void ggml_cuda_flash_attn_ext_vec_case                          \
-    <D, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst);         \
-    extern template void ggml_cuda_flash_attn_ext_vec_partial_case                  \
-    <D, type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst,          \
-        float * partial_dst, float2 * partial_meta, int nparts)
+// turbo V with any K
+#define EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, type_K)         \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_TURBO2_0); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_TURBO3_0); \
+    extern DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_TURBO4_0); \
 
-#define EXTERN_DECL_FATTN_VEC_CASES(D, type_K)                     \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_F16);          \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q4_0);         \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q4_1);         \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_0);         \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q5_1);         \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_Q8_0);         \
-    EXTERN_DECL_FATTN_VEC_CASE(D, type_K, GGML_TYPE_BF16);
-
-#define DECL_FATTN_VEC_CASE_D512(type_K, type_V)                                  \
-    template void ggml_cuda_flash_attn_ext_vec_case_d512                          \
-    <type_K, type_V>(ggml_backend_cuda_context & ctx, ggml_tensor * dst)          \
+// all pairs that have a turbo K or a turbo V
+#define EXTERN_DECL_FATTN_VEC_CASES_TURBO(D)                             \
+    EXTERN_DECL_FATTN_VEC_CASES(D, GGML_TYPE_TURBO2_0)                   \
+    EXTERN_DECL_FATTN_VEC_CASES(D, GGML_TYPE_TURBO3_0)                   \
+    EXTERN_DECL_FATTN_VEC_CASES(D, GGML_TYPE_TURBO4_0)                   \
+    extern DECL_FATTN_VEC_CASE(D, GGML_TYPE_TURBO2_0, GGML_TYPE_PQ2_0M); \
+    extern DECL_FATTN_VEC_CASE(D, GGML_TYPE_TURBO3_0, GGML_TYPE_PQ2_0M); \
+    extern DECL_FATTN_VEC_CASE(D, GGML_TYPE_TURBO4_0, GGML_TYPE_PQ2_0M); \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_F16)                \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_Q4_0)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_Q4_1)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_Q5_0)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_Q5_1)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_Q8_0)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_BF16)               \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_PQ2_0M)             \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_TURBO2_0)           \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_TURBO3_0)           \
+    EXTERN_DECL_FATTN_VEC_CASES_TURBO_V(D, GGML_TYPE_TURBO4_0)           \
 
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_F16)
 EXTERN_DECL_FATTN_VEC_CASES( 64, GGML_TYPE_Q4_0)
@@ -964,108 +735,6 @@ EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q5_1)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_Q8_0)
 EXTERN_DECL_FATTN_VEC_CASES(256, GGML_TYPE_BF16)
 
-// TurboQuant3 - turbo3 K + turbo3 V (KV cache uses same type)
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0);
-
-// Mixed turbo3/q8_0 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_Q8_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
-
-// Mixed f16/turbo3 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_F16, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_F16, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_TURBO3_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_F16);
-
-// TurboQuant2 -- turbo2 K + turbo2 V
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0);
-
-// Mixed turbo2/q8_0 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_Q8_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0);
-
-// Mixed f16/turbo2 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_F16, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_F16, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_TURBO2_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_F16);
-
-// Mixed turbo3/turbo2 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO3_0);
-
-// TurboQuant4 - turbo4 K + turbo4 V (KV cache uses same type)
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
-
-// Mixed turbo4/q8_0 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_Q8_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
-
-// Mixed f16/turbo4 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_F16, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_F16, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_F16, GGML_TYPE_TURBO4_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_F16);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_F16);
-
-// Mixed turbo4/turbo3 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO3_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO4_0);
-
-// Mixed turbo4/turbo2 KV cache types
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO2_0);
-
-EXTERN_DECL_FATTN_VEC_CASE( 64, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(128, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0);
-EXTERN_DECL_FATTN_VEC_CASE(256, GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO4_0);
-
-#ifdef GGML_USE_HIP
-// D=512 VEC instances (decode-only, K=q8_0; turbo-K excluded because it is VGPR-unsafe on RDNA4)
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_F16);
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_BF16);
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO3_0);
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO2_0);
-extern DECL_FATTN_VEC_CASE_D512(GGML_TYPE_Q8_0, GGML_TYPE_TURBO4_0);
-#endif
+EXTERN_DECL_FATTN_VEC_CASES_TURBO( 64)
+EXTERN_DECL_FATTN_VEC_CASES_TURBO(128)
+EXTERN_DECL_FATTN_VEC_CASES_TURBO(256)

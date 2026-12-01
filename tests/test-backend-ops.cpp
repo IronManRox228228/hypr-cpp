@@ -15076,6 +15076,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 1, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 131072, 512, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
 
+    // decode with quantized KV at the qwen35 shape (turbo vs q4_0)
+    for (auto [tk, tv] : std::vector<std::pair<ggml_type, ggml_type>>{
+            {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q4_0, GGML_TYPE_TURBO2_0}, {GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO3_0},
+            {GGML_TYPE_TURBO3_0, GGML_TYPE_TURBO2_0}, {GGML_TYPE_TURBO2_0, GGML_TYPE_TURBO2_0}}) {
+        for (int kv : {16384, 65536}) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, 1, true, false, 0, 0, GGML_PREC_F32, tk, tv));
+        }
+    }
+
     for (int kv : { 4096, 8192, 16384,32768, 65536, }) {
         for (int hs : { 64, 128, 256, 512, 576, }) {
             const int  hsv    = hs == 576 ? 512 : hs;

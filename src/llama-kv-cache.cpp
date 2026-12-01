@@ -325,10 +325,24 @@ llama_kv_cache::llama_kv_cache(
                     model.attn_rot ? "LLAMA_ATTN_ROT_DISABLE" : "llama_model_set_attn_rot");
         }
 
+        // turbo types rotate inside set_rows; skip this rotation so K/V are not rotated twice
+        for (const auto & [type, n_embd_head, name] : {
+                std::tuple{type_k, hparams.n_embd_head_k(), "K"},
+                std::tuple{type_v, hparams.n_embd_head_v(), "V"}}) {
+            if (!llama_kv_is_turbo(type)) {
+                continue;
+            }
+            const uint32_t blck = (uint32_t) ggml_blck_size(type);
+            if (n_embd_head % 64 != 0 || n_embd_head % blck != 0) {
+                throw std::runtime_error(format("%s cache type %s needs a head size that is a multiple of %u (model has %u)",
+                        name, ggml_type_name(type), std::max(64u, blck), n_embd_head));
+            }
+        }
+
         bool attn_rot_k =
             !attn_rot_disable &&
             n_embd_head_k_all > 0 &&
-            ggml_is_quantized(type_k) &&
+            ggml_is_quantized(type_k) && !llama_kv_is_turbo(type_k) &&
             hparams.n_embd_head_k() % 64 == 0;
 
         // always create Hadamard rotation tensors for DeepSeek lightning indexers
@@ -341,7 +355,7 @@ llama_kv_cache::llama_kv_cache(
         const bool attn_rot_v =
             !attn_rot_disable &&
             n_embd_head_v_all > 0 &&
-            ggml_is_quantized(type_v) &&
+            ggml_is_quantized(type_v) && !llama_kv_is_turbo(type_v) &&
             hparams.n_embd_head_v() % 64 == 0;
 
         if (attn_rot_k) {
@@ -1449,7 +1463,15 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    ggml_tensor * result = ggml_set_rows(ctx, k, k_cur, k_idxs);
+
+    // turbo: tell set_rows the WHT group size (must match the Q rotation in build_attn_mha)
+    if (llama_kv_is_turbo(k->type)) {
+        const int32_t wht_group = llama_kv_turbo_group(n_embd_head);
+        memcpy(result->op_params, &wht_group, sizeof(int32_t));
+    }
+
+    return result;
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1484,8 +1506,19 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        ggml_tensor * result = ggml_set_rows(ctx, v, v_cur, v_idxs);
+
+        // turbo: tell set_rows the WHT group size (must match the inverse in build_attn_mha)
+        if (llama_kv_is_turbo(v->type)) {
+            const int32_t wht_group = llama_kv_turbo_group(n_embd_head);
+            memcpy(result->op_params, &wht_group, sizeof(int32_t));
+        }
+
+        return result;
     }
+
+    // turbo V is stored per row; the transposed (non-FA) layout is not supported
+    GGML_ASSERT(!llama_kv_is_turbo(v->type) && "turbo V cache needs flash attention");
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {
         // we can merge dims 0, 1 and 2

@@ -8,6 +8,16 @@
 #include <unordered_map>
 #include <vector>
 
+// TurboQuant KV types: K/V are WHT-rotated inside set_rows
+static inline bool llama_kv_is_turbo(ggml_type type) {
+    return type == GGML_TYPE_TURBO2_0 || type == GGML_TYPE_TURBO3_0 || type == GGML_TYPE_TURBO4_0;
+}
+
+// WHT group size for a turbo head of n_embd_head values (head must be a multiple of 64)
+static inline int32_t llama_kv_turbo_group(int64_t n_embd_head) {
+    return n_embd_head % 128 == 0 ? 128 : 64;
+}
+
 struct llama_cparams;
 struct llama_hparams;
 struct llama_model;

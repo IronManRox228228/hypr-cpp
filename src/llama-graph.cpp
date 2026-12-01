@@ -3068,6 +3068,20 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                  int   il) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
+    // turbo K/V are stored WHT-rotated: rotate Q the same way so Q.K is unchanged,
+    // and undo the V rotation on the attention output below
+    const bool    k_is_turbo   = llama_kv_is_turbo(k->type);
+    const bool    v_is_turbo   = llama_kv_is_turbo(v->type);
+    const int32_t v_turbo_grp  = llama_kv_turbo_group(v->ne[0]);
+    if (k_is_turbo) {
+        GGML_ASSERT(q->ne[0] == k->ne[0] && v_mla == nullptr && "turbo K cache: MLA is not supported");
+        if (!ggml_is_contiguous(q)) {
+            q = ggml_cont(ctx0, q);
+        }
+        q = ggml_turbo_wht(ctx0, q, 0, llama_kv_turbo_group(k->ne[0]), nullptr);
+    }
+    GGML_ASSERT((!v_is_turbo || v_mla == nullptr) && "turbo V cache: MLA is not supported");
+
     // split the batch into streams if needed
     const auto n_stream = k->ne[3];
 
@@ -3107,6 +3121,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
+
+        if (v_is_turbo) {
+            cur = ggml_turbo_wht(ctx0, cur, 1, v_turbo_grp, nullptr); // 1 = inverse
+        }
 
         if (v_mla) {
 #if 0
@@ -3173,6 +3191,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
         ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
         cb(kqv, "kqv", il);
+
+        if (v_is_turbo) {
+            kqv = ggml_turbo_wht(ctx0, kqv, 1, v_turbo_grp, nullptr); // 1 = inverse
+        }
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
         if (v_mla) {
