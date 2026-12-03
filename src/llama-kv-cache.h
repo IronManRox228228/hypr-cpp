@@ -18,6 +18,11 @@ static inline int32_t llama_kv_turbo_group(int64_t n_embd_head) {
     return n_embd_head % 128 == 0 ? 128 : 64;
 }
 
+// turbo blocks hold 128 values: turbo heads are stored zero-padded to a multiple of 128
+static inline uint32_t llama_kv_turbo_pad(ggml_type type, uint32_t n_embd_head) {
+    return llama_kv_is_turbo(type) ? (n_embd_head + 127)/128*128 : n_embd_head;
+}
+
 struct llama_cparams;
 struct llama_hparams;
 struct llama_model;
@@ -267,6 +272,7 @@ public:
 
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;
@@ -485,6 +491,7 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_kq_mask   (ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
     void set_input_k_rot(ggml_tensor * dst) const;
     void set_input_v_rot(ggml_tensor * dst) const;

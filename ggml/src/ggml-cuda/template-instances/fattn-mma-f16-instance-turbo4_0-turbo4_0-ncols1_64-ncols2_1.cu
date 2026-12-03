@@ -1,0 +1,8 @@
+// TurboQuant in-place MMA flash attention instance.
+
+#include "../fattn-mma-f16.cuh"
+
+#if GGML_CUDA_FA_TURBO4_0_TURBO4_0
+DECL_FATTN_MMA_F16_CASE_KV2(128, 128, 64, 1, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
+DECL_FATTN_MMA_F16_CASE_KV2(256, 256, 64, 1, GGML_TYPE_TURBO4_0, GGML_TYPE_TURBO4_0);
+#endif

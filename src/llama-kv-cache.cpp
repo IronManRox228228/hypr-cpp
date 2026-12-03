@@ -209,8 +209,14 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // [TAG_V_CACHE_VARIABLE]
-        const uint32_t n_embd_k_gqa =            hparams.n_embd_k_gqa(il);
-        const uint32_t n_embd_v_gqa = !v_trans ? hparams.n_embd_v_gqa(il) : hparams.n_embd_v_gqa_max();
+        const uint32_t n_embd_k_gqa = llama_kv_is_turbo(type_k)
+            ? llama_kv_turbo_pad(type_k, hparams.n_embd_head_k(il)) * hparams.n_head_kv(il)
+            : hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_v_gqa = !v_trans
+            ? (llama_kv_is_turbo(type_v)
+                ? llama_kv_turbo_pad(type_v, hparams.n_embd_head_v(il)) * hparams.n_head_kv(il)
+                : hparams.n_embd_v_gqa(il))
+            : hparams.n_embd_v_gqa_max();
 
         const char * dev_name = "CPU";
 
@@ -326,17 +332,11 @@ llama_kv_cache::llama_kv_cache(
         }
 
         // turbo types rotate inside set_rows; skip this rotation so K/V are not rotated twice
-        for (const auto & [type, n_embd_head, name] : {
-                std::tuple{type_k, hparams.n_embd_head_k(), "K"},
-                std::tuple{type_v, hparams.n_embd_head_v(), "V"}}) {
-            if (!llama_kv_is_turbo(type)) {
-                continue;
-            }
-            const uint32_t blck = (uint32_t) ggml_blck_size(type);
-            if (n_embd_head % 64 != 0 || n_embd_head % blck != 0) {
-                throw std::runtime_error(format("%s cache type %s needs a head size that is a multiple of %u (model has %u)",
-                        name, ggml_type_name(type), std::max(64u, blck), n_embd_head));
-            }
+        // turbo heads are padded to 128; K and V padding must match the attention kernels (same head size)
+        if (llama_kv_is_turbo(type_k) != llama_kv_is_turbo(type_v) &&
+                (hparams.n_embd_head_k() % 128 != 0 || hparams.n_embd_head_v() % 128 != 0)) {
+            throw std::runtime_error(format("mixing turbo and non-turbo K/V needs a head size that is a multiple of 128 (model has %u)",
+                    hparams.n_embd_head_k()));
         }
 
         bool attn_rot_k =
@@ -1261,6 +1261,12 @@ bool llama_kv_cache::get_can_shift() const {
     if (hparams.n_pos_per_embd() > 1) {
         return false;
     }
+    // turbo K is stored WHT-rotated; RoPE cannot be applied to it in place
+    for (const auto & layer : layers) {
+        if (layer.k && llama_kv_is_turbo(layer.k->type)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1375,13 +1381,15 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     const uint64_t kv_size      = get_size();
     const uint64_t n_embd_k_gqa = k->ne[0];
 
-    assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
+    const uint32_t n_embd_head_k = llama_kv_turbo_pad(k->type, hparams.n_embd_head_k(il));
+
+    assert(n_embd_k_gqa == (uint64_t) n_embd_head_k*hparams.n_head_kv(il));
 
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     return ggml_view_4d(ctx, k,
-            hparams.n_embd_head_k(il), hparams.n_head_kv(il), n_kv, ns,
-            ggml_row_size(k->type, hparams.n_embd_head_k(il)),
+            n_embd_head_k, hparams.n_head_kv(il), n_kv, ns,
+            ggml_row_size(k->type, n_embd_head_k),
             ggml_row_size(k->type, n_embd_k_gqa),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size),
             ggml_row_size(k->type, n_embd_k_gqa*kv_size)*sinfo.s0);
@@ -1398,13 +1406,15 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     // [TAG_V_CACHE_VARIABLE]
     assert(n_embd_v_gqa >= hparams.n_embd_v_gqa(il));
 
+    const uint32_t n_embd_head_v = llama_kv_turbo_pad(v->type, hparams.n_embd_head_v(il));
+
     const uint32_t ns = sinfo.s1 - sinfo.s0 + 1;
 
     if (!v_trans) {
         // note: v->nb[1] <= v->nb[2]
         return ggml_view_4d(ctx, v,
-                hparams.n_embd_head_v(il), hparams.n_head_kv(il), n_kv, ns,
-                ggml_row_size(v->type, hparams.n_embd_head_v(il)),          // v->nb[1]
+                n_embd_head_v, hparams.n_head_kv(il), n_kv, ns,
+                ggml_row_size(v->type, n_embd_head_v),          // v->nb[1]
                 ggml_row_size(v->type, n_embd_v_gqa),                   // v->nb[2]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size),           // v->nb[3]
                 ggml_row_size(v->type, n_embd_v_gqa*kv_size)*sinfo.s0);
@@ -1412,8 +1422,8 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
 
     // note: v->nb[1] > v->nb[2]
     return ggml_view_4d(ctx, v,
-            n_kv, hparams.n_head_kv(il), hparams.n_embd_head_v(il), ns,
-            ggml_row_size(v->type, kv_size*hparams.n_embd_head_v(il)),  // v->nb[1]
+            n_kv, hparams.n_head_kv(il), n_embd_head_v, ns,
+            ggml_row_size(v->type, kv_size*n_embd_head_v),  // v->nb[1]
             ggml_row_size(v->type, kv_size),                        // v->nb[2]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa),           // v->nb[3]
             ggml_row_size(v->type, kv_size*n_embd_v_gqa)*sinfo.s0);
@@ -1436,6 +1446,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
             bias = ggml_cast(ctx, bias, k_cur->type);
         }
         k_cur = ggml_sub(ctx, k_cur, bias);
+    }
+
+    // turbo: zero-pad each head to the cache head size
+    if (llama_kv_is_turbo(k->type) && k_cur->ne[0] % 128 != 0) {
+        k_cur = ggml_pad(ctx, k_cur, llama_kv_turbo_pad(k->type, k_cur->ne[0]) - k_cur->ne[0], 0, 0, 0);
     }
 
     const int64_t n_embd_head = k_cur->ne[0];
@@ -1480,6 +1495,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
     const int32_t ikv = map_layer_ids.at(il);
 
     auto * v = layers[ikv].v;
+
+    // turbo: zero-pad each head to the cache head size
+    if (llama_kv_is_turbo(v->type) && v_cur->ne[0] % 128 != 0) {
+        v_cur = ggml_pad(ctx, v_cur, llama_kv_turbo_pad(v->type, v_cur->ne[0]) - v_cur->ne[0], 0, 0, 0);
+    }
 
     const int64_t n_embd_head = v_cur->ne[0];
     const int64_t n_head      = v_cur->ne[1];
@@ -2114,6 +2134,20 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
     }
 }
 
+void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    const int64_t n_kv = dst->ne[0];
+    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
+        for (int64_t j = 0; j < n_kv; ++j) {
+            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
+            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
+        }
+    }
+    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+}
+
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {
     if (!(dst->flags & GGML_TENSOR_FLAG_INPUT)) {
         return;  // the device copy (attn_rot_dev), already filled
@@ -2562,7 +2596,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_k_gqa = (uint32_t) layer.k->ne[0]; // may be wider than hparams for padded turbo heads
 
         auto * k = layer.k_stream[cr.strm];
 
@@ -2586,7 +2620,7 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            const uint32_t n_embd_v_gqa = layer.v ? (uint32_t) layer.v->ne[0] : 0; // may be wider for padded turbo heads
 
             auto * v = layer.v_stream[cr.strm];
             if (!v) {
@@ -2885,7 +2919,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_k_gqa = (uint32_t) layer.k->ne[0]; // may be wider than hparams for padded turbo heads
 
         auto * k = layer.k_stream[strm];
 
@@ -2916,7 +2950,7 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
         for (const auto & layer : layers) {
             const uint32_t il = layer.il;
 
-            const uint32_t n_embd_v_gqa = hparams.n_embd_v_gqa(il);
+            const uint32_t n_embd_v_gqa = layer.v ? (uint32_t) layer.v->ne[0] : 0; // may be wider for padded turbo heads
 
             auto * v = layer.v_stream[strm];
             if (!v) {
@@ -3046,7 +3080,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
     for (const auto & layer : layers) {
         const uint32_t il = layer.il;
 
-        const uint32_t n_embd_k_gqa = hparams.n_embd_k_gqa(il);
+        const uint32_t n_embd_k_gqa = (uint32_t) layer.k->ne[0]; // may be wider than hparams for padded turbo heads
 
         auto * k = layer.k_stream[strm];
 
@@ -3072,7 +3106,7 @@ void llama_kv_cache::state_clear(llama_seq_id seq_id, uint32_t strm, const slot_
         }
 
         if (!v_trans) {
-            const size_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
+            const size_t v_size_row = ggml_row_size(v->type, v->ne[0]);
 
             if (is_contiguous) {
                 llama_clear_tensor_data(v, sinfo.head() * v_size_row, cell_count * v_size_row);
@@ -3256,6 +3290,10 @@ void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ub
 
 void llama_kv_cache_context::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_pos_bucket(dst, ubatch);
+}
+
+void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+    kv->set_input_relative_pos(dst, ubatch, extent);
 }
 
 void llama_kv_cache_context::set_input_k_rot(ggml_tensor * dst) const {

@@ -179,6 +179,11 @@ static void turbo_innerq_init(void) {
         innerq_enabled = 0;
         return;
     }
+    // graph does not apply the Q inverse scale yet, so scaling K would corrupt attention
+    GGML_LOG_WARN("%s: TURBO_INNERQ is not supported in this build, ignoring\n", __func__);
+    innerq_enabled = 0;
+    return;
+
     innerq_target_tokens = atoi(env);
     innerq_enabled = 1;  // calibrating
 
@@ -330,6 +335,25 @@ static __device__ __forceinline__ void turbo_fa_ctab_init(const int tid) {
         t[tid] = TURBO_CENTROIDS_3BIT[tid - 4];
     } else if (tid < 28) {
         t[tid] = TURBO_CENTROIDS_4BIT[tid - 12];
+    }
+}
+
+// MMA FA pair tables in shared memory: [0,16) turbo2, [16,80) turbo3.
+// Entry a + n*b holds (centroid a, centroid b) as half2, so one load dequantizes two values.
+static __device__ __forceinline__ half2 * turbo_fa_ptab() {
+    __shared__ half2 t[80];
+    return t;
+}
+
+static __device__ __forceinline__ void turbo_fa_ptab_init(const int tid, const int nthreads) {
+    half2 * t = turbo_fa_ptab();
+    for (int i = tid; i < 80; i += nthreads) {
+        if (i < 16) {
+            t[i] = __floats2half2_rn(TURBO_CENTROIDS_2BIT[i & 3], TURBO_CENTROIDS_2BIT[i >> 2]);
+        } else {
+            const int u = i - 16;
+            t[i] = __floats2half2_rn(TURBO_CENTROIDS_3BIT[u & 7], TURBO_CENTROIDS_3BIT[u >> 3]);
+        }
     }
 }
 
