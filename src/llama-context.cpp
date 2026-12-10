@@ -3324,6 +3324,21 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         return false;
     }
 
+    // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
+    if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
+        return false;
+    }
+
+    for (int i = 1; i < ggml_graph_n_nodes(graph); i++) {
+        const ggml_tensor * other = ggml_graph_node(graph, i);
+        for (int k = 0; k < GGML_MAX_SRC; k++) {
+            if (other->src[k] == dst) {
+                // another reader of the same copy may need experts that node 0 does not select, so copy the whole tensor
+                return false;
+            }
+        }
+    }
+
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;

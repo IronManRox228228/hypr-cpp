@@ -165,6 +165,15 @@ static __device__ __forceinline__ void ggml_cuda_pdl_lc() {
 #endif // defined(GGML_CUDA_USE_PDL) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
+// hint one 32 byte sector of a load that the next kernel of the stream will read
+static __device__ __forceinline__ void ggml_cuda_prefetch_l2(const void * p) {
+#if defined(GGML_USE_HIP)
+    (void) p;
+#else
+    asm volatile("prefetch.global.L2 [%0];" :: "l"(p));
+#endif
+}
+
 #ifdef __CUDA_ARCH_LIST__
 constexpr bool ggml_cuda_has_arch_impl(int) {
     return false;
