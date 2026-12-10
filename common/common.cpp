@@ -150,6 +150,66 @@ int32_t common_cpu_get_num_physical_cores() {
     return n_threads > 0 ? (n_threads <= 4 ? n_threads : n_threads / 2) : 4;
 }
 
+#if defined(_WIN32)
+
+// fills mask with every logical CPU of the performance cores; returns that logical CPU count,
+// or 0 if the CPU is not hybrid or the query fails
+static int32_t win_perf_core_mask(bool (&mask)[GGML_MAX_N_THREADS]) {
+    for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
+        mask[i] = false;
+    }
+
+    DWORD buffer_size = 0;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &buffer_size) &&
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        return 0;
+    }
+
+    std::vector<char> buffer(buffer_size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &buffer_size)) {
+        return 0;
+    }
+
+    int32_t min_class = INT32_MAX;
+    int32_t max_class = 0;
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    while (buffer_size > 0) {
+        if (info->Relationship == RelationProcessorCore) {
+            if (info->Processor.GroupCount != 1 || info->Processor.GroupMask[0].Group != 0) {
+                return 0;
+            }
+            min_class = std::min(min_class, static_cast<int32_t>(info->Processor.EfficiencyClass));
+            max_class = std::max(max_class, static_cast<int32_t>(info->Processor.EfficiencyClass));
+        }
+        buffer_size -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char*>(info) + info->Size);
+    }
+
+    if (min_class == max_class) {
+        return 0; // not hybrid
+    }
+
+    int32_t count = 0;
+    buffer_size = buffer.size();
+    info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data());
+    while (buffer_size > 0) {
+        if (info->Relationship == RelationProcessorCore && info->Processor.EfficiencyClass == max_class) {
+            for (int32_t i = 0; i < 64; i++) {
+                if (info->Processor.GroupMask[0].Mask & (KAFFINITY(1) << i)) {
+                    mask[i] = true;
+                    count++;
+                }
+            }
+        }
+        buffer_size -= info->Size;
+        info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(reinterpret_cast<char*>(info) + info->Size);
+    }
+
+    return count;
+}
+
+#endif
+
 #if defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
 #include <pthread.h>
 
@@ -227,6 +287,12 @@ int32_t common_cpu_get_num_math() {
         smt_factor = logical_cpus / phy_cpus;
     }
     return phy_cpus * std::min(smt_factor, 2);
+#elif defined(_WIN32)
+    bool mask[GGML_MAX_N_THREADS];
+    int32_t n_perf = win_perf_core_mask(mask);
+    if (n_perf > 0) {
+        return n_perf;
+    }
 #endif
     return common_cpu_get_num_physical_cores();
 }
@@ -300,6 +366,20 @@ void postprocess_cpu_params(common_cpu_params & cpuparams, const common_cpu_para
             cpuparams.n_threads = common_cpu_get_num_math();
         }
     }
+
+#if defined(_WIN32)
+    // hybrid CPU, no mask given: pin to performance cores when the thread count fits on them
+    if (!cpuparams.mask_valid && role_model == nullptr) {
+        bool mask[GGML_MAX_N_THREADS];
+        int32_t n_perf = win_perf_core_mask(mask);
+        if (n_perf > 0 && cpuparams.n_threads <= n_perf) {
+            std::copy(std::begin(mask), std::end(mask), std::begin(cpuparams.cpumask));
+            cpuparams.mask_valid = true;
+            cpuparams.strict_cpu = true;
+            COM_INF("pinning %d threads to %d performance-core CPUs\n", cpuparams.n_threads, n_perf);
+        }
+    }
+#endif
 
     for (int32_t i = 0; i < GGML_MAX_N_THREADS; i++) {
         if (cpuparams.cpumask[i]) {
