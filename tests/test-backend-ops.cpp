@@ -11861,9 +11861,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    // n_slots > 0 needs strided view bounds (upstream #31584), not ported yet
     for (int64_t H : { 0, 8 }) {
-        for (int64_t n_slots : { 0 }) {
+        for (int64_t n_slots : { 0, 4 }) {
             for (bool res : { false, true }) {
                 for (int64_t Ts : { 1, 3, 5, 33 }) {
                     for (int64_t S : { 1, 2 }) {
@@ -11875,6 +11874,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t K : { 2, 3, 8 }) {
         test_cases.emplace_back(new test_short_conv(256, 5, 2, 4, 0, true, K));
+        test_cases.emplace_back(new test_short_conv(256, 3, 1, 0, 6, false, K));
     }
     for (int64_t T : { 1, 3 }) {
         for (int64_t Q : { 1, 3, 4 }) {
