@@ -1,22 +1,83 @@
-# llama.cpp
 # ***i am speed.***
 
-> [!IMPORTANT]
-> **This is the PrismML fork of llama.cpp**, the main line behind the [Bonsai](https://huggingface.co/collections/prism-ml/bonsai) models (branch `prism`, developed as `prism-v7`). It tracks current mainline llama.cpp and adds the fork's low-bit formats and runtime features on top.
->
-> **New here? Start with the [Bonsai-demo](https://github.com/PrismML-Eng/Bonsai-demo) repo.** It downloads the right models and the correct prebuilt binaries for your hardware/backend automatically.
->
-> **Which ternary model file to use:**
->
-> - `*-PQ2_0.gguf` (fork group-128, ggml id 142): preferred on Metal, CUDA, HIP and CPU. About 6% smaller than group-64.
-> - `*-Q2_0_g64.gguf` / 27B `*-Q2_g64.gguf` (official group-64, ggml id 42): runs on every backend here AND on mainline llama.cpp. If unsure, use this. Newer model releases name this file plain `*-Q2_0.gguf`.
-> - `*-Q2_0.gguf` on OLDER model repos is the **deprecated legacy format** (group 128 stored as id 42). It does not load on these builds; the error tells you which file to get instead. If you must run it, use the frozen [`prism-v5`](https://github.com/PrismML-Eng/llama.cpp/tree/prism-v5) line and its final release [`prism-b9601`](https://github.com/PrismML-Eng/llama.cpp/releases/tag/prism-b9601-68faa14).
->
-> **Speculative decoding (dspark)** is supported via mainline's draft-dspark plus fork patches. Drafters published for older model releases need a one-time conversion with `gguf-dspark-to-dflash` (see [SPECULATIVE.md](https://github.com/PrismML-Eng/Bonsai-demo/blob/main/SPECULATIVE.md) in Bonsai-demo); newer releases ship ready-to-use drafters.
->
-> Do NOT build from `prism-v6` (stale mid-migration snapshot) and do NOT mix this fork's `ggml-*` libraries with a stock llama.cpp build.
+# hypr-cpp
+
+A speed-focused fork of llama.cpp for small NVIDIA GPUs. Built on PrismML's `prism` branch.
+Not affiliated with upstream llama.cpp or PrismML.
+
+## What hypr adds
+
+Over stock llama.cpp and over Prism:
+
+- PTQ1_0 ternary (Bonsai) support, from Prism.
+- TurboQuant KV cache types `turbo2`, `turbo3`, `turbo4`, with flash attention on CUDA (CPU path too).
+- MTP drafting for Bonsai (`--spec-type draft-mtp`), checked with turbo KV on the draft context.
+- Loop-aware fit placement for looped models such as Inkling 2 (hand port of upstream draft #32777). `-fit` puts looped MoE layers on the GPU first.
+- Ada prefill defaults: `GGML_CUDA_PREFILL_OPT` and `GGML_CUDA_GDN_MMA` are on by default on Ada.
+- J128 PTQ1_0 prefill kernel (sm_80+). Included in this build's working tree; may not be committed yet.
+- Indexed-bias flash attention for Inkling 2 (upstream #33063, #33053).
+
+## Numbers
+
+All on RTX 4060 Laptop (8 GB), Windows 11, CUDA 13.5. Higher is better.
+
+| Test | Setting | Result |
+|---|---|---|
+| Bonsai 2.5 27B PTQ1_0, pp512 | 115 W, llama-bench, stock Prism build | 733 tok/s |
+| same, Ada defaults | 115 W, `PREFILL_OPT` + `GDN_MMA` | 859 tok/s (+17%) |
+| same, plus J128 kernel | 115 W, 3 interleaved rounds, mean | about 908 tok/s (865 without) |
+| Bonsai 2.5 27B MTP | `draft-mtp`, turbo3 K / turbo2 V draft KV | 64.5 tok/s, 72% draft acceptance |
+| Inkling 2 Mini, 180k ctx | `-fit` with loop-aware placement, q4_0 KV, ub 512, op offload, 8.7k prompt | 188-206 pp tok/s, 19.7-20.5 tg tok/s |
+
+The J128 numbers are PTQ1_0 prefill only. PPL is unchanged within rounding (9.8988 -> 9.9032 on wikitext, 8 chunks at c2048 base).
+Numbers come from the maintainer's own runs. They are one machine, not a benchmark suite.
+
+## Tested on
+
+RTX 4060 Laptop (Ada, sm_89), Windows 11, CUDA 13.5. Turing, Ampere and Blackwell builds compile but are untested. The J128 kernel needs sm_80+.
+
+## Build (Windows, CUDA)
+
+```
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build --config Release -j
+```
+
+A prebuilt Windows CUDA zip is coming with the first release.
+
+## Env switches
+
+| Variable | Meaning |
+|---|---|
+| `GGML_CUDA_PREFILL_OPT` | Master switch for prefill paths that measured faster with identical output. Unset: on for Ampere, Ada, Hopper, Blackwell, off elsewhere. `0` all off, `1` all on where supported. A per-path switch overrides it. |
+| `GGML_CUDA_GDN_MMA` | Chunked MMA prefill for gated delta net (qwen35-style) models. `1` on, `0` off, unset follows `PREFILL_OPT`. |
+| `GGML_CUDA_PTQ1_J128` | J=128 PTQ1_0 prefill kernel, NVIDIA sm_80+. `1` on, `0` off, unset follows `PREFILL_OPT`. |
+| `GGML_CUDA_NO_PINNED` | Set to disable pinned (page-locked) host memory. |
+
+## Known issues
+
+- `--load-mode mlock` on Windows can run out of memory at warmup when fit's VRAM margin is tight (`-fitt 512` or lower) at long context. Pinned memory above about half of system RAM exhausts the WDDM shared budget. Workaround: keep the default `-fitt 1024`, or use mmap, or set `GGML_CUDA_NO_PINNED=1`.
+- `test-backend-ops` MUL_MAT `pq2_0` m=1 n=2 k=1024 failed once. It looks flaky. Under investigation.
+
+## Credits
+
+hypr-cpp stands on other people's work. All code below is MIT unless noted.
+
+| Component | Source | License |
+|---|---|---|
+| llama.cpp / ggml | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT, see `LICENSE` |
+| Base fork, PTQ1_0 / PQ2_0 ternary formats, Bonsai support, MTP and DFlash drafting | [PrismML-Eng/llama.cpp](https://github.com/PrismML-Eng/llama.cpp), branch `prism` | MIT (same text as `LICENSE`) |
+| TurboQuant KV types turbo2/3/4 (hand port) | [AtomicBot-ai/atomic-llama-cpp-turboquant](https://github.com/AtomicBot-ai/atomic-llama-cpp-turboquant), see `licenses/LICENSE-atomic-llama-cpp-turboquant` | MIT |
+| TurboQuant design and reference kernels (upstream of Atomic's work) | [TheTom/llama-cpp-turboquant](https://github.com/TheTom/llama-cpp-turboquant) | MIT |
+| J128 PTQ1_0 prefill kernel, adapted from the Yukon cuda.fast Bonsai engine | [Layr-Labs/cudafast-bonsai2-9b-engine](https://github.com/Layr-Labs/cudafast-bonsai2-9b-engine), see `licenses/yukon-cudafast` | MIT (copyright GumbiiDigital) |
+| Upstream llama.cpp PRs ported by hand: #32740, #32901, #33063, #33053, #32777 (draft), #34150, #31584 | [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) | MIT |
+| nlohmann json | bundled in `vendor/` | MIT, see `licenses/LICENSE-jsonhpp` |
+
+Other community PRs merged through the Prism branch keep their original authors in the git history.
 
 ---
+
+# llama.cpp (upstream README follows)
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
 

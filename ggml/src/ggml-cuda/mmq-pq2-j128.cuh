@@ -4,11 +4,12 @@
 // https://github.com/Layr-Labs/cudafast-bonsai2-9b-engine/tree/2c62b6cdd3ddabb4a418672e259c6be2baff20eb
 // (llama.cpp/ggml/src/ggml-cuda/mmq-pq2-j128.cuh), MIT licensed, see licenses/yukon-cudafast.
 // Port changes: ordinary launches (no programmatic stream serialization), no D1 activations, no fused GLU or
-// plane-copy launches (no persistent weight copies); device code is compiled for sm_90+ only (the stream-k path
-// uses TMA bulk copies and mbarriers). The GLU/ADD/D1 template paths are kept to stay diffable with the source,
+// plane-copy launches (no persistent weight copies); device code is compiled for sm_80+ (the stream-k path
+// uses TMA bulk copies and mbarriers, so it stays sm_90+ only). The GLU/ADD/D1 template paths are kept to stay diffable with the source,
 // but only <PURE, ADD=false, GLU=false, COMPACT> is instantiated. Numerics are unchanged from the source.
 
-// Originally written for GB10 (sm_121); runs on any NVIDIA sm_90+. J=128 PQ2_0 x q8_1 matmul (prefill) at 16 warps per SM.
+// Originally written for GB10 (sm_121); runs on any NVIDIA sm_90+ (the pure-tiling path also runs on sm_80+).
+// J=128 PQ2_0 x q8_1 matmul (prefill) at 16 warps per SM.
 //
 // Bit-exact replacement for mul_mat_q<GGML_TYPE_PQ2_0, 128, false> (+ its stream-k fixup):
 //  * same work partition: CTA (b, q) runs every K segment that block b of the old kernel runs (the
@@ -667,7 +668,14 @@ static __global__ void mul_mat_q_pq2_j128(
         const char * __restrict__ x, const int * y, float * dst, float * tmp_fixup,
         const int nrows_x, const int nkb, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const int ncols_dst, const int ntx, const float * res, float * dst_add) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER && !defined(GGML_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP)
+    // Non-PURE (stream-k) needs TMA bulk copies and mbarriers (sm_90+ only); PURE tiling runs on sm_80+.
+#if __CUDA_ARCH__ < GGML_CUDA_CC_HOPPER
+    if constexpr (!PURE) {
+        NO_DEVICE_CODE; // stream-k needs TMA (sm_90+)
+        return;
+    }
+#endif
     constexpr int I    = 128; // tile of the old kernel
     constexpr int J    = 128;
     constexpr int ROWS = 64;
@@ -772,7 +780,7 @@ static __global__ void mul_mat_q_pq2_j128(
     }
 #else
     NO_DEVICE_CODE;
-#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
 }
 
 // C74: mul_mat_q_stream_k_fixup<type, 128, false, GGML_PREC_Q8> (no ids, one channel and one sample) for the ADD variant. The
@@ -874,8 +882,8 @@ static __global__ void mul_mat_q_pq2_j128_fixup_add(
 }
 
 // ---------------------------------------------------------------------------------------------
-// Host side (included by mmq.cuh after mmq_args). Used on NVIDIA sm_90+ (see launch_mul_mat_q), for
-// mul_mat_q<GGML_TYPE_PQ2_0, 128, false> without ids/channels/samples.
+// Host side (included by mmq.cuh after mmq_args). Used on NVIDIA sm_80+ (stream-k path sm_90+ only; see
+// launch_mul_mat_q), for mul_mat_q<GGML_TYPE_PQ2_0, 128, false> without ids/channels/samples.
 
 static constexpr size_t ggml_cuda_pq2_j128_smem() {
     return (size_t) (2*128*ggml_cuda_pq2_j128_ys + 64*ggml_cuda_pq2_j128_xs)*sizeof(int);
@@ -896,8 +904,8 @@ static bool ggml_cuda_mmq_pq2_j128_supported(const mmq_args & args) {
         ((args.nrows_x + 127)/128)*((args.ncols_max + 127)/128)*(args.ncols_x/QK_PQ2_0) < (int64_t(1) << 30);
 }
 
-// GGML_CUDA_PQ2_J128: 0 = off, any other integer = on (any NVIDIA sm_90+ device). Unset: on for Hopper (cc 9.x), where
-// it is validated bit-exact and faster; opt-in on Blackwell/GB10.
+// GGML_CUDA_PQ2_J128: 0 = off, any other integer = on (any NVIDIA sm_80+ device; the stream-k path needs sm_90+).
+// Unset: on for Hopper (cc 9.x), where it is validated bit-exact and faster; opt-in on Blackwell/GB10.
 static bool ggml_cuda_pq2_j128_enabled(const int cc) {
     static const int env = [] {
         const char * e = getenv("GGML_CUDA_PQ2_J128");
@@ -906,8 +914,8 @@ static bool ggml_cuda_pq2_j128_enabled(const int cc) {
     return env >= 0 ? env == 1 : cc >= GGML_CUDA_CC_HOPPER && cc < 1000;
 }
 
-// GGML_CUDA_PTQ1_J128: 1 = run PTQ1_0 J=128 prefill through the same kernel on NVIDIA sm_90+, 0 = off,
-// unset = follow GGML_CUDA_PREFILL_OPT.
+// GGML_CUDA_PTQ1_J128: 1 = run PTQ1_0 J=128 prefill through the same kernel on NVIDIA sm_80+ (the stream-k
+// path needs sm_90+), 0 = off, unset = follow GGML_CUDA_PREFILL_OPT.
 static bool ggml_cuda_ptq1_j128_enabled(const int cc) {
     static const int env = ggml_cuda_env_tristate("GGML_CUDA_PTQ1_J128");
     return env >= 0 ? env == 1 : ggml_cuda_prefill_opt(cc);
