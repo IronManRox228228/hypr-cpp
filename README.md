@@ -14,7 +14,8 @@ Over stock llama.cpp and over Prism:
 - MTP drafting for Bonsai (`--spec-type draft-mtp`), checked with turbo KV on the draft context.
 - Loop-aware fit placement for looped models such as Inkling 2 (hand port of upstream draft #32777). `-fit` puts looped MoE layers on the GPU first.
 - Ada prefill defaults: `GGML_CUDA_PREFILL_OPT` and `GGML_CUDA_GDN_MMA` are on by default on Ada.
-- J128 PTQ1_0 prefill kernel (sm_80+). Included in this build's working tree; may not be committed yet.
+- J128 PTQ1_0 prefill kernel (sm_80+).
+- PTQ1_0 activations quantized with one scale per 128 values, so J128 chains 4 tensor-core mma per scale.
 - Indexed-bias flash attention for Inkling 2 (upstream #33063, #33053).
 
 ## Numbers
@@ -26,10 +27,11 @@ All on RTX 4060 Laptop (8 GB), Windows 11, CUDA 13.5. Higher is better.
 | Bonsai 2.5 27B PTQ1_0, pp512 | 115 W, llama-bench, stock Prism build | 733 tok/s |
 | same, Ada defaults | 115 W, `PREFILL_OPT` + `GDN_MMA` | 859 tok/s (+17%) |
 | same, plus J128 kernel | 115 W, 3 interleaved rounds, mean | about 908 tok/s (865 without) |
+| same, plus A128 activation scales | 115 W, 3 interleaved rounds, mean | about 1103 tok/s (913 without, +21%) |
 | Bonsai 2.5 27B MTP | `draft-mtp`, turbo3 K / turbo2 V draft KV | 64.5 tok/s, 72% draft acceptance |
 | Inkling 2 Mini, 180k ctx | `-fit` with loop-aware placement, q4_0 KV, ub 512, op offload, 8.7k prompt | 188-206 pp tok/s, 19.7-20.5 tg tok/s |
 
-The J128 numbers are PTQ1_0 prefill only. PPL is unchanged within rounding (9.8988 -> 9.9032 on wikitext, 8 chunks at c2048 base).
+The J128 and A128 numbers are PTQ1_0 prefill only. PPL is unchanged within rounding (9.8988 -> 9.9032 on wikitext, 8 chunks at c2048 base). A128 vs per-32 scales: PPL 9.8874 -> 9.8889, mean KLD 0.00054, same top token 99.1%.
 Numbers come from the maintainer's own runs. They are one machine, not a benchmark suite.
 
 ## Tested on
@@ -52,6 +54,7 @@ A prebuilt Windows CUDA zip is coming with the first release.
 | `GGML_CUDA_PREFILL_OPT` | Master switch for prefill paths that measured faster with identical output. Unset: on for Ampere, Ada, Hopper, Blackwell, off elsewhere. `0` all off, `1` all on where supported. A per-path switch overrides it. |
 | `GGML_CUDA_GDN_MMA` | Chunked MMA prefill for gated delta net (qwen35-style) models. `1` on, `0` off, unset follows `PREFILL_OPT`. |
 | `GGML_CUDA_PTQ1_J128` | J=128 PTQ1_0 prefill kernel, NVIDIA sm_80+. `1` on, `0` off, unset follows `PREFILL_OPT`. |
+| `GGML_CUDA_PTQ1_A128` | PTQ1_0 prefill: one activation scale per 128 values (default on). `0` keeps one per 32. |
 | `GGML_CUDA_NO_PINNED` | Set to disable pinned (page-locked) host memory. |
 
 ## Known issues

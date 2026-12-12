@@ -58,6 +58,18 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_mma(int (&d)[4], const
 #endif
 }
 
+// d += a*b (int32), d in/out
+static __device__ __forceinline__ void ggml_cuda_pq2_j128_mma_acc(int (&d)[4], const int (&a)[4], const int b0, const int b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE && !defined(GGML_USE_HIP)
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    GGML_UNUSED_VARS(d, a, b0, b1);
+    NO_DEVICE_CODE;
+#endif
+}
+
 static __device__ __forceinline__ void ggml_cuda_pq2_j128_ldsm_x4(int (&r)[4], const uint32_t addr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_TURING && !defined(GGML_USE_HIP)
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
@@ -352,7 +364,7 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_compute(float (&acc)[2
 }
 
 // Exact compact compute loop with one K sub-block live at a time.
-template <bool DT = false>
+template <bool DT = false, bool W = false>
 static __device__ __forceinline__ void ggml_cuda_pq2_ws_compute_compact(float (&acc)[2][4][4], const uint32_t xs, const uint32_t ys,
         const uint32_t dbt = 0) {
     const int lane = threadIdx.x;
@@ -377,34 +389,86 @@ static __device__ __forceinline__ void ggml_cuda_pq2_ws_compute_compact(float (&
         }
     }
 
-    // sub-block outer: A of one sub-block live (8 registers), dB per (column tile, sub-block)
+    if constexpr (!W) {
+        // sub-block outer: A of one sub-block live (8 registers), dB per (column tile, sub-block)
 #pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        int A[2][4];
+        for (int s = 0; s < 4; ++s) {
+            int A[2][4];
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt) {
+                ggml_cuda_pq2_j128_ldsm_x4(A[rt], xa + rt*16*XS + s*32);
+            }
+#pragma unroll
+            for (int ct = 0; ct < 4; ++ct) {
+                float dB[2];
+                if constexpr (DT) {
+                    // transposed D4 scales: [s][column] floats of the warp's columns, columns 2c, 2c+1 adjacent
+                    const float2 v = ggml_cuda_pq2_j128_lds_v2f32(dbt + s*512 + (ct*8 + 2*c)*4);
+                    dB[0] = v.x; dB[1] = v.y;
+                } else {
+                    dB[0] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + 4*s);
+                    dB[1] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + YS + 4*s);
+                }
+                int B[2];
+                ggml_cuda_pq2_j128_ldsm_x2(B, ya + ct*8*YS + s*32);
+#pragma unroll
+                for (int rt = 0; rt < 2; ++rt) {
+                    int C[4];
+                    ggml_cuda_pq2_j128_mma(C, A[rt], B[0], B[1]);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const float t = __fmaf_rn(__int_as_float(C[l]), dA[rt][l/2], ndA[rt][l/2]);
+                        acc[rt][ct][l] = __fmaf_rn(t, dB[l%2], acc[rt][ct][l]);
+                    }
+                }
+            }
+        }
+    } else {
+        // W: one activation scale per K block. Chain the 4 mma of the K block in int32
+        // (|sum of 4 idots| <= 128*2*127 < 2^22, the magic number trick still holds), apply the scale once.
+        int C[2][4][4];
 #pragma unroll
         for (int rt = 0; rt < 2; ++rt) {
-            ggml_cuda_pq2_j128_ldsm_x4(A[rt], xa + rt*16*XS + s*32);
+#pragma unroll
+            for (int ct = 0; ct < 4; ++ct) {
+#pragma unroll
+                for (int l = 0; l < 4; ++l) C[rt][ct][l] = GGML_CUDA_PQ2_J128_MAGIC;
+            }
         }
+        // sub-block outer: A of one sub-block live (8 registers)
+#pragma unroll 1
+        for (int s = 0; s < 4; ++s) {
+            int A[2][4];
+#pragma unroll
+            for (int rt = 0; rt < 2; ++rt) {
+                ggml_cuda_pq2_j128_ldsm_x4(A[rt], xa + rt*16*XS + s*32);
+            }
+#pragma unroll
+            for (int ct = 0; ct < 4; ++ct) {
+                int B[2];
+                ggml_cuda_pq2_j128_ldsm_x2(B, ya + ct*8*YS + s*32);
+#pragma unroll
+                for (int rt = 0; rt < 2; ++rt) {
+                    ggml_cuda_pq2_j128_mma_acc(C[rt][ct], A[rt], B[0], B[1]);
+                }
+            }
+        }
+        // one scale per K block: the s = 0 scales
 #pragma unroll
         for (int ct = 0; ct < 4; ++ct) {
             float dB[2];
             if constexpr (DT) {
-                // transposed D4 scales: [s][column] floats of the warp's columns, columns 2c, 2c+1 adjacent
-                const float2 v = ggml_cuda_pq2_j128_lds_v2f32(dbt + s*512 + (ct*8 + 2*c)*4);
+                const float2 v = ggml_cuda_pq2_j128_lds_v2f32(dbt + (ct*8 + 2*c)*4);
                 dB[0] = v.x; dB[1] = v.y;
             } else {
-                dB[0] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + 4*s);
-                dB[1] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + YS + 4*s);
+                dB[0] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS);
+                dB[1] = ggml_cuda_pq2_j128_lds_f32(yd + ct*8*YS + YS);
             }
-            int B[2];
-            ggml_cuda_pq2_j128_ldsm_x2(B, ya + ct*8*YS + s*32);
 #pragma unroll
             for (int rt = 0; rt < 2; ++rt) {
-                int C[4];
-                ggml_cuda_pq2_j128_mma(C, A[rt], B[0], B[1]);
 #pragma unroll
                 for (int l = 0; l < 4; ++l) {
-                    const float t = __fmaf_rn(__int_as_float(C[l]), dA[rt][l/2], ndA[rt][l/2]);
+                    const float t = __fmaf_rn(__int_as_float(C[rt][ct][l]), dA[rt][l/2], ndA[rt][l/2]);
                     acc[rt][ct][l] = __fmaf_rn(t, dB[l%2], acc[rt][ct][l]);
                 }
             }
@@ -414,7 +478,7 @@ static __device__ __forceinline__ void ggml_cuda_pq2_ws_compute_compact(float (&
 
 // (D1 compute not ported: prism has no D1 activation producer.)
 
-template <bool PURE, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0>
+template <bool PURE, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0, bool W = false>
 static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
         float (&acc)[2][4][4], const uint32_t smem, const char * __restrict__ x, const int * y,
         const int row0, const int stride_row_x, const int ncols_y, const int col0,
@@ -474,7 +538,7 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
                 ggml_cuda_pq2_j128_hint(xblk + (HINT_D - 1)*BS + hint_off);
             }
             if constexpr (D1) static_assert(!D1, "D1 not ported");
-            else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<false>(acc, xw, yw + cur*YBYTES);
+            else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<false, W>(acc, xw, yw + cur*YBYTES);
             else ggml_cuda_pq2_j128_compute<false>(acc, xw, yw + cur*YBYTES);
             if (kb + 1 >= kb_stop) {
                 break;
@@ -542,7 +606,7 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_segment(
                 ggml_cuda_pq2_j128_hint(xblk + (HINT_D - 1)*BS + hint_off);
             }
             if constexpr (D1) static_assert(!D1, "D1 not ported");
-            else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
+            else if constexpr (COMPACT) ggml_cuda_pq2_ws_compute_compact<true, W>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
             else ggml_cuda_pq2_j128_compute<true>(acc, xw, yw + cur*YBYTES, dbw + cur*2048);
             if (kb + 1 >= kb_stop) {
                 break;
@@ -662,7 +726,7 @@ static __device__ __forceinline__ void ggml_cuda_pq2_j128_store_glu(
 // res and dst_add have dst's layout (stride_col_dst). dst_add may be dst or res; it overlaps nothing else.
 // GLU (pure tiling only): x is a gate/up row-interleaved weight of 2*F rows, dst the F-row gate output (see
 // ggml_cuda_pq2_j128_store_glu); every accumulator is the one the separate gate and up launches compute.
-template <bool PURE, bool ADD, bool GLU = false, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0>
+template <bool PURE, bool ADD, bool GLU = false, bool COMPACT = false, bool D1 = false, ggml_type XT = GGML_TYPE_PQ2_0, bool WIDE = false>
 __launch_bounds__(256, 2)
 static __global__ void mul_mat_q_pq2_j128(
         const char * __restrict__ x, const int * y, float * dst, float * tmp_fixup,
@@ -726,7 +790,7 @@ static __global__ void mul_mat_q_pq2_j128(
         if constexpr (ADD) {
             ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
         }
-        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, 0, nkb, ph);
+        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT,WIDE>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, 0, nkb, ph);
         if constexpr (ADD) {
             const int64_t off = (int64_t) jt*J*stride_col_dst + it*I;
             ggml_cuda_pq2_j128_store_add(acc, dst_add + off, res + off, stride_col_dst, row_in_tile, col_in_tile,
@@ -754,7 +818,7 @@ static __global__ void mul_mat_q_pq2_j128(
         if (whole) {
             ggml_cuda_pq2_j128_res_hint(res, stride_col_dst, it*I + q*ROWS, jt*J, ncols_dst);
         }
-        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
+        ggml_cuda_pq2_j128_segment<PURE,COMPACT,D1,XT,WIDE>(acc, smem, x, y, it*I + q*ROWS, stride_row_x, ncols_y, jt*J, kb0_start, kb0_stop, ph);
         if (!ends_tile) {
             ggml_cuda_pq2_j128_store(acc, tmp_fixup + (int64_t) b*(J*I), I, row_in_tile, col_in_tile, J - 1);
             return;
@@ -954,14 +1018,21 @@ static void ggml_cuda_mmq_pq2_j128_launch(const mmq_args & args, const int grid,
     constexpr size_t smem = ggml_cuda_pq2_j128_smem() + (PURE ? 0 : 4096); // stream-k: + 2 x 2 KB transposed D4 scales
     const int nkb = (int) (args.ncols_x / QK_PQ2_0);
     const int ntx = (int) ((args.ncols_max + 127) / 128);
-    const auto kernel = (COMPACT || ggml_cuda_pq2_prefill_compact_mode() == 1)
-        ? mul_mat_q_pq2_j128<PURE, ADD, false, true, false, type> : mul_mat_q_pq2_j128<PURE, ADD, false, false, false, type>;
-    static bool attr_set[GGML_CUDA_MAX_DEVICES] = {};
+    const bool wide = ggml_cuda_mmq_q8_1_wide(type);
+    const bool compact = COMPACT || ggml_cuda_pq2_prefill_compact_mode() == 1;
+    // W only affects the compact kernel (the non-compact choice stays W = false)
+    const auto kernel = compact
+        ? (wide ? mul_mat_q_pq2_j128<PURE, ADD, false, true, false, type, true>
+                : mul_mat_q_pq2_j128<PURE, ADD, false, true, false, type>)
+        : mul_mat_q_pq2_j128<PURE, ADD, false, false, false, type>;
+    static bool attr_set[GGML_CUDA_MAX_DEVICES][3] = {};
     const int device = ggml_cuda_get_device();
-    if (!attr_set[device]) {
+    // one entry per distinct kernel (compact non-wide, compact wide, non-compact)
+    const int attr_key = compact ? (wide ? 1 : 0) : 2;
+    if (!attr_set[device][attr_key]) {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared));
-        attr_set[device] = true;
+        attr_set[device][attr_key] = true;
     }
     kernel<<<dim3(2*grid, 1, 1), dim3(32, 8, 1), smem, stream>>>(args.x, args.y, args.dst, tmp_fixup, (int) args.nrows_x, nkb, (int) args.stride_row_x, (int) args.ncols_y,
         (int) args.nrows_dst, (int) args.ncols_dst, ntx, (const float *) nullptr, (float *) nullptr);

@@ -109,6 +109,12 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
     }
 }
 
+// PTQ1_0: one q8_1 scale per 128 values (written into all 4 d4 slots). Default on; GGML_CUDA_PTQ1_A128=0 turns it off.
+static bool ggml_cuda_mmq_q8_1_wide(const ggml_type type_x) {
+    static const bool on = []() { const char * v = getenv("GGML_CUDA_PTQ1_A128"); return v ? atoi(v) != 0 : true; }();
+    return on && type_x == GGML_TYPE_PTQ1_0;
+}
+
 struct tile_x_sizes {
     int qs;
     int dm;

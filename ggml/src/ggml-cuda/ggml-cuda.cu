@@ -3329,7 +3329,7 @@ static int ggml_cuda_try_glu_fwht_mmq(ggml_backend_cuda_context & ctx, const ggm
         out = blk->get();
     }
     if (!ggml_cuda_fwht_quantize_mmq_d4(g0->data, g0->type, (const float *) signs->data, n, out, u.K, u.ncols, ctx.stream(),
-                                        (const float *) g1->data)) {
+                                        (const float *) g1->data, ggml_cuda_mmq_q8_1_wide(u.wtype))) {
         return 0;
     }
     if (blk) {
@@ -3451,7 +3451,7 @@ static int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgr
             out = blk->get();
         }
         if (!ggml_cuda_fwht_quantize_mmq_d4(x->data, x->type, signs ? (const float *) signs->data : nullptr, n, out,
-                                            u.K, u.ncols, ctx.stream())) {
+                                            u.K, u.ncols, ctx.stream(), nullptr, ggml_cuda_mmq_q8_1_wide(u.wtype))) {
             return 0;
         }
         if (blk) {
