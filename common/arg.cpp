@@ -2967,6 +2967,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT_TARGET"));
     add_opt(common_arg(
+        { "--fit-budget" }, "[os|physical]",
+        string_format("memory budget used by --fit. os: the OS-reported free memory (default). physical (Windows only): "
+            "also use the VRAM Windows holds back from its WDDM budget; may slow down if other apps need VRAM"),
+        [](common_params & params, const std::string & value) {
+            if (value == "os") {
+                params.fit_params_budget_physical = false;
+            } else if (value == "physical") {
+                params.fit_params_budget_physical = true;
+            } else {
+                throw std::invalid_argument(
+                    string_format("error: invalid value for --fit-budget: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_FIT_BUDGET"));
+    add_opt(common_arg(
         { "-fitc", "--fit-ctx" }, "N",
         string_format("minimum ctx size that can be set by --fit option, default: %" PRIu32, params.fit_params_min_ctx),
         [](common_params & params, int value) {

@@ -43,6 +43,9 @@ void common_fit_print(
                  llama_model_params * mparams,
                llama_context_params * cparams);
 
+// Windows: add the VRAM held back by the WDDM budget to each GPU's free memory when fitting.
+void common_fit_set_budget_physical(bool on);
+
 void common_memory_breakdown_print(const llama_context * ctx);
 
 struct common_device_memory_data {

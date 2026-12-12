@@ -56,10 +56,12 @@ A prebuilt Windows CUDA zip is coming with the first release.
 | `GGML_CUDA_PTQ1_J128` | J=128 PTQ1_0 prefill kernel, NVIDIA sm_80+. `1` on, `0` off, unset follows `PREFILL_OPT`. |
 | `GGML_CUDA_PTQ1_A128` | PTQ1_0 prefill: one activation scale per 128 values (default on). `0` keeps one per 32. |
 | `GGML_CUDA_NO_PINNED` | Set to disable pinned (page-locked) host memory. |
+| `GGML_CUDA_PINNED_CHUNK_MB` | Size of each pinned host chunk for CPU-side weights, default 1024. Hand layouts within a few MiB of full VRAM may need `4096` (each chunk costs a little VRAM on Windows). |
 
 ## Known issues
 
-- `--load-mode mlock` on Windows can run out of memory at warmup when fit's VRAM margin is tight (`-fitt 512` or lower) at long context. Pinned memory above about half of system RAM exhausts the WDDM shared budget. Workaround: keep the default `-fitt 1024`, or use mmap, or set `GGML_CUDA_NO_PINNED=1`.
+- `--fit-budget physical` (Windows): by default `-fit` plans against the WDDM VRAM budget, about 90% of the card. This flag lets it use the VRAM Windows holds back. Inkling 2 Mini at 180k with `-fitt 256`: prefill 206 -> 248 tok/s, generation 18.4 -> 21.5 tok/s. If another app needs VRAM at the same time, Windows may move buffers to system RAM, which is slow. Best when the desktop runs on another GPU.
+- `--load-mode mlock` on Windows with VRAM use above the WDDM budget could fail at warmup with 4 GiB pinned chunks. Chunks are now 1 GiB (see `GGML_CUDA_PINNED_CHUNK_MB`).
 - `test-backend-ops` MUL_MAT `pq2_0` m=1 n=2 k=1024 failed once. It looks flaky. Under investigation.
 
 ## Credits

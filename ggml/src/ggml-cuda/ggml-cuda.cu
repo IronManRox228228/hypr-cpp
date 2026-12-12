@@ -1362,7 +1362,13 @@ static ggml_backend_buffer_t ggml_backend_cuda_host_buffer_type_alloc_buffer(ggm
 static size_t ggml_backend_cuda_host_buffer_type_get_max_size(ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(buft);
     // very large pinned allocations can fail (e.g. on Windows) and fall back to pageable memory, smaller ones succeed
-    return 4ull*1024*1024*1024;
+    // Windows: 1 GiB chunks avoid warmup OOM when VRAM use is above the WDDM budget, but each chunk costs
+    // a little VRAM, so layouts at the VRAM edge may need GGML_CUDA_PINNED_CHUNK_MB=4096
+    static const size_t chunk = []() -> size_t {
+        const char * env = getenv("GGML_CUDA_PINNED_CHUNK_MB");
+        return env ? (size_t) atoll(env) * 1024 * 1024 : 1ull*1024*1024*1024;
+    }();
+    return chunk;
 }
 
 ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {

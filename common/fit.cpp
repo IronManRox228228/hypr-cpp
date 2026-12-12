@@ -5,6 +5,13 @@
 
 #include "../src/llama-ext.h"
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <dxgi1_6.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -27,6 +34,67 @@ enum common_layer_fraction_t {
 class common_params_fit_exception : public std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+
+static bool g_fit_budget_physical = false;
+
+void common_fit_set_budget_physical(bool on) {
+    g_fit_budget_physical = on;
+}
+
+// Bytes of VRAM the WDDM budget holds back on the adapter named desc (0 if unknown or not Windows).
+static int64_t common_fit_wddm_holdback(const char * desc) {
+#ifdef _WIN32
+    int n_matches = 0;
+    int64_t holdback = 0;
+
+    IDXGIFactory6 * factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(__uuidof(IDXGIFactory6), reinterpret_cast<void **>(&factory)))) {
+        // high-performance order: plain EnumAdapters1 hides the dGPU on hybrid laptops
+        for (UINT i = 0; ; i++) {
+            IDXGIAdapter1 * adapter = nullptr;
+            const HRESULT hr = factory->EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                __uuidof(IDXGIAdapter1), reinterpret_cast<void **>(&adapter));
+            if (hr == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            if (FAILED(hr) || adapter == nullptr) {
+                continue;
+            }
+
+            DXGI_ADAPTER_DESC1 d1;
+            if (SUCCEEDED(adapter->GetDesc1(&d1)) && (d1.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                const int n = WideCharToMultiByte(CP_UTF8, 0, d1.Description, -1, nullptr, 0, nullptr, nullptr);
+                if (n > 0) {
+                    std::string utf8(n - 1, '\0');
+                    WideCharToMultiByte(CP_UTF8, 0, d1.Description, -1, &utf8[0], n, nullptr, nullptr);
+                    if (utf8 == desc) {
+                        n_matches++;
+                        IDXGIAdapter3 * adapter3 = nullptr;
+                        if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&adapter3)))) {
+                            DXGI_QUERY_VIDEO_MEMORY_INFO info;
+                            if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) &&
+                                d1.DedicatedVideoMemory > info.Budget) {
+                                holdback = static_cast<int64_t>(d1.DedicatedVideoMemory - info.Budget);
+                            }
+                            adapter3->Release();
+                        }
+                    }
+                }
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+
+    if (n_matches != 1) {
+        return 0;
+    }
+    return holdback;
+#else
+    GGML_UNUSED(desc);
+#endif
+    return 0;
+}
 
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const char * path_model,
@@ -116,6 +184,24 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         size_t free;
         size_t total;
         ggml_backend_dev_memory(dev, &free, &total);
+
+        // Windows: the CUDA free memory is the WDDM budget, not the physical VRAM
+        if (g_fit_budget_physical && free > 0) {
+            const enum ggml_backend_dev_type t = ggml_backend_dev_type(dev);
+            if (t == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                const int64_t hb = common_fit_wddm_holdback(ggml_backend_dev_description(dev));
+                if (hb > 0) {
+                    free = std::min(total, free + (size_t) hb);
+
+                    static bool logged = false;
+                    if (!logged) {
+                        LOG_INF("%s: device %s: WDDM budget holds back %" PRId64 " MiB, new free memory %" PRId64 " MiB\n",
+                                __func__, ggml_backend_dev_name(dev), hb / (1024 * 1024), (int64_t) free / (1024 * 1024));
+                        logged = true;
+                    }
+                }
+            }
+        }
 
         // Some non-GPU accelerator backends, such as BLAS, report 0/0 and rely on
         // the host-memory fallback. For GPU-like backends, keep 0/0 so --fit does
