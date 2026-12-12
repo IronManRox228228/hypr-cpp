@@ -32,9 +32,12 @@ struct fattn_indexed_bias {
         return {table + first_query*query_stride + head*n_bins, indices + first_query*n_keys, n_bins, n_keys, query_stride};
     }
 
-    __device__ float add(float mask, int query, int key) const {
-        const int bin = indices[query*n_keys + key];
+    __device__ float add_bin(float mask, int query, int bin) const {
         return bin >= 0 && bin < n_bins ? mask + table[query*query_stride + bin] : mask;
+    }
+
+    __device__ float add(float mask, int query, int key) const {
+        return add_bin(mask, query, indices[query*n_keys + key]);
     }
 };
 

@@ -14644,10 +14644,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 7, 2, 17, kv_rows, true, type));
         }
+        // q4_0 K/V (the type Inkling uses), head size 128, GQA 3, kv 768, n_batch 65 and 512
+        for (int64_t nb : {65, 512}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 1, 17, kv_rows, true, GGML_TYPE_Q4_0));
+        }
         for (int64_t nb : {1, 7}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 700, nb, 2, 17, kv_rows));
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, kv_rows, true,  GGML_TYPE_F16, 10.0f));
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, kv_rows, false, GGML_TYPE_F16, 0.0f, true));
+        }
+
+        // On Turing and later, CUDA's MMA kernel groups 2 or 8 Q heads per tile, and GQA 12 also pads the second group
+        for (int64_t nb : {4, 65}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 2, 768, nb, 2, 17));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 1, 12, 768, nb, 2, 17));
+        }
+        // 8-column MMA tile with 128 keys per K/V tile; GQA 12 pads the second group of 8 Q heads
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(64, 2, 3, 768, 2, 2, 17));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 1, 12, 768, 1, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
+        // head size 64 without softcap or sinks, head size 128 with softcap and sinks, at 12, 20, 65 queries
+        for (int64_t nb : {12, 20, 65}) {
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(64, 2, 3, 768, nb, 2, 17, false, false));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, false, true, GGML_TYPE_F16, 10.0f));
         }
     }
 
