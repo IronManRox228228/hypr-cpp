@@ -738,6 +738,11 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
 }
 
+// FWHT q8 scratch blocks are freed in graph order, not LIFO, so they get a legacy pool of their own
+std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_fwht_pool(ggml_backend_cuda_context & ctx, int device) {
+    return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
+}
+
 // destroying a cuBLAS handle while a graph is being captured in a different thread can result in a CUDA error
 // this lock is used to ensure that no cuBLAS handle is destroyed while a graph is being captured
 
@@ -3148,6 +3153,7 @@ struct ggml_cuda_fwht_q8_uses {
     int64_t   K         = 0;
     int64_t   ncols     = 0;
     ggml_type wtype     = GGML_TYPE_COUNT;
+    int       last_use  = INT_MAX; // graph index of the last consumer, INT_MAX: unknown (hold until reset)
 };
 
 static bool ggml_cuda_fwht_q8_find_uses(const ggml_cgraph * cgraph, const int i_mm, const int cc, const bool accept_pq2,
@@ -3158,8 +3164,10 @@ static bool ggml_cuda_fwht_q8_find_uses(const ggml_cgraph * cgraph, const int i_
     int64_t & K         = u.K;
     int64_t & ncols     = u.ncols;
     ggml_type & wtype   = u.wtype;
+    int &     last_use  = u.last_use;
     aliases[0] = mm;
     n_aliases  = 1;
+    last_use   = 0;
     int uses_expected = ggml_node_get_use_count(cgraph, i_mm);
     int uses_found    = 0;
     for (int j = i_mm + 1; j < cgraph->n_nodes; ++j) {
@@ -3180,6 +3188,7 @@ static bool ggml_cuda_fwht_q8_find_uses(const ggml_cgraph * cgraph, const int i_
                 continue;
             }
             uses_found++;
+            last_use = j;
             if (t->op == GGML_OP_RESHAPE && t->view_src == mm && t->data == mm->data &&
                     ggml_nelements(t) == ggml_nelements(mm) && ggml_is_contiguous(t)) {
                 if (n_aliases == 8 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -3226,6 +3235,7 @@ static bool ggml_cuda_fwht_mmq_find_uses(const ggml_cgraph * cgraph, const int i
     u = ggml_cuda_fwht_q8_uses();
     u.aliases[0] = mm;
     u.n_aliases  = 1;
+    u.last_use   = 0;
     int uses_expected = ggml_node_get_use_count(cgraph, i_mm);
     int uses_found    = 0;
     for (int j = i_mm + 1; j < cgraph->n_nodes; ++j) {
@@ -3246,6 +3256,7 @@ static bool ggml_cuda_fwht_mmq_find_uses(const ggml_cgraph * cgraph, const int i
                 continue;
             }
             uses_found++;
+            u.last_use = j;
             if (t->op == GGML_OP_RESHAPE && t->view_src == mm && t->data == mm->data &&
                     ggml_nelements(t) == ggml_nelements(mm) && ggml_is_contiguous(t)) {
                 if (u.n_aliases == 8 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -3331,7 +3342,7 @@ static int ggml_cuda_try_glu_fwht_mmq(ggml_backend_cuda_context & ctx, const ggm
     std::unique_ptr<ggml_cuda_pool_alloc<char>> blk;
     void * out = mm->data; // stable address (CUDA graphs) unless it overlaps an input
     if (overlaps(g0, mm) || overlaps(g1, mm) || overlaps(signs, mm) || q8_bytes > ggml_nbytes(mm)) {
-        blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
+        blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.fwht_q8_pool(), q8_bytes);
         out = blk->get();
     }
     if (!ggml_cuda_fwht_quantize_mmq_d4(g0->data, g0->type, (const float *) signs->data, n, out, u.K, u.ncols, ctx.stream(),
@@ -3339,7 +3350,7 @@ static int ggml_cuda_try_glu_fwht_mmq(ggml_backend_cuda_context & ctx, const ggm
         return 0;
     }
     if (blk) {
-        ctx.fwht_q8().held.push_back(std::move(blk));
+        ctx.fwht_q8().hold(std::move(blk), u.last_use);
     }
     ggml_cuda_fwht_q8 e;
     e.layout = GGML_CUDA_Q8_1_MMQ_D4;
@@ -3453,7 +3464,7 @@ static int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgr
         std::unique_ptr<ggml_cuda_pool_alloc<char>> blk;
         void * out = mm->data;
         if (out_aliases_in || q8_bytes > ggml_nbytes(mm)) {
-            blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
+            blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.fwht_q8_pool(), q8_bytes);
             out = blk->get();
         }
         if (!ggml_cuda_fwht_quantize_mmq_d4(x->data, x->type, signs ? (const float *) signs->data : nullptr, n, out,
@@ -3461,7 +3472,7 @@ static int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgr
             return 0;
         }
         if (blk) {
-            ctx.fwht_q8().held.push_back(std::move(blk));
+            ctx.fwht_q8().hold(std::move(blk), u.last_use);
         }
         ggml_cuda_fwht_q8 e;
         e.layout = GGML_CUDA_Q8_1_MMQ_D4;
@@ -3501,9 +3512,9 @@ static int ggml_cuda_try_fwht_q8(ggml_backend_cuda_context & ctx, const ggml_cgr
     const size_t q8_bytes = (size_t) (ncols * ne0_padded) * sizeof(block_q8_1) / QK8_1;
     void * out = mm->data;
     if (out_aliases_in) {
-        auto blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), q8_bytes);
+        auto blk = std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.fwht_q8_pool(), q8_bytes);
         out = blk->get();
-        ctx.fwht_q8().held.push_back(std::move(blk));
+        ctx.fwht_q8().hold(std::move(blk), u.last_use);
     } else if ((int64_t) q8_bytes > (int64_t) ggml_nbytes(mm)) {
         return 0; // the quantized rows must fit in the F32 output allocation
     }
@@ -6017,6 +6028,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                 // attention block would quantize (all consumers are plain MUL_MATs with the AOS layout)
                 bool with_q8 = false;
                 int64_t ne0_pad = 0;
+                int last_use = INT_MAX;
                 if (ok && n_fused == 11 && tail_level >= 3) {
                     const int64_t nrows = n[0]->src[0]->ne[1];
                     ne0_pad = GGML_PAD(nc, MATRIX_ROW_PADDING);
@@ -6027,6 +6039,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                         for (int q = 0; with_q8 && q < GGML_MAX_SRC; ++q) {
                             if (t->src[q] != n[10]) continue;
                             ++uses_found;
+                            last_use = k;
                             with_q8 = t->op == GGML_OP_MUL_MAT && q == 1 && t->src[0]->ne[2] == 1 && t->src[0]->ne[3] == 1 &&
                                       ggml_cuda_q8_1_layout_host(t->src[0]->type, (int) nrows, false) == GGML_CUDA_Q8_1_AOS;
                         }
@@ -6062,9 +6075,9 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                     }
                     if (with_q8) {
                         const size_t q8_bytes = (size_t) (n[0]->src[0]->ne[1] * ne0_pad) * sizeof(block_q8_1) / QK8_1;
-                        auto blk = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->pool(), q8_bytes);
+                        auto blk = std::make_unique<ggml_cuda_pool_alloc<char>>(cuda_ctx->fwht_q8_pool(), q8_bytes);
                         char * q8 = blk->get();
-                        cuda_ctx->fwht_q8().held.push_back(std::move(blk));
+                        cuda_ctx->fwht_q8().hold(std::move(blk), last_use);
                         ggml_cuda_op_tail_fused(*cuda_ctx, n, n_fused, nullptr, nullptr, (block_q8_1 *) q8, (int) ne0_pad);
                         ggml_cuda_fwht_q8 e;
                         e.layout = GGML_CUDA_Q8_1_AOS;
@@ -7550,6 +7563,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->fwht_q8().reset();
             cuda_ctx->gdn_conv().reset();
 
+            // the reorder above permutes nodes inside a concurrent region, so a block's last-reader index no
+            // longer orders it: such graphs keep their FWHT blocks until reset
+            cuda_ctx->fwht_q8().keep_until_reset = should_launch_concurrent_events;
 
             // GGML_CUDA_OP_TIMING=1: see ggml_cuda_op_timing
             static const bool op_timing = getenv("GGML_CUDA_OP_TIMING") != nullptr;
@@ -7557,6 +7573,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+
+                // one stream, graph order: a block whose readers all ran before this node goes back to the pool
+                cuda_ctx->fwht_q8().release_before(i);
+
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end

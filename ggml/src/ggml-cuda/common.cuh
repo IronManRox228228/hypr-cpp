@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <climits>
 #include <cstdio>
 #include <string>
 #include <unordered_map>
@@ -1724,13 +1725,21 @@ struct ggml_cuda_fwht_q8 {
 
 struct ggml_cuda_fwht_q8_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_fwht_q8> entries;
-    std::vector<std::unique_ptr<ggml_cuda_pool_alloc<char>>> held; // released at reset(), newest first (VMM pool is LIFO)
+
+    // pool blocks holding the q8_1 rows: go back to the FWHT pool once the last node that reads them has run
+    struct held_block {
+        std::unique_ptr<ggml_cuda_pool_alloc<char>> blk;
+        int last_use = INT_MAX; // graph index of the last reader, INT_MAX: until reset
+    };
+    std::vector<held_block> held;
+    // the concurrent-stream reorder permutes nodes, so the indices say nothing about when a block is done
+    bool keep_until_reset = false;
+
     // nodes a fusion already computed ahead of their position in the graph (ggml_cuda_try_fuse look-ahead);
     // the evaluation loop skips them
     std::unordered_set<const ggml_tensor *> precomputed;
 
-    // the implicit destructor would release `held` oldest first, which the VMM pool asserts on. The
-    // owning context also calls reset() before its pools go away (this member is declared before them).
+    // the owning context calls reset() before its pools go away (the FWHT pool is declared before this member)
     ~ggml_cuda_fwht_q8_context() {
         reset();
     }
@@ -1738,8 +1747,30 @@ struct ggml_cuda_fwht_q8_context {
     void reset() {
         entries.clear();
         precomputed.clear();
-        while (!held.empty()) {
-            held.pop_back();
+        keep_until_reset = false;
+        held.clear(); // the legacy FWHT pool takes blocks back in any order
+    }
+
+    void hold(std::unique_ptr<ggml_cuda_pool_alloc<char>> blk, const int last_use) {
+        held.push_back({ std::move(blk), keep_until_reset ? INT_MAX : last_use });
+    }
+
+    // release every held block whose readers all ran before node i, with the entries that point at it
+    void release_before(const int i) {
+        for (auto it = held.begin(); it != held.end(); ) {
+            if (it->last_use >= i) {
+                ++it;
+                continue;
+            }
+            const void * data = it->blk->get();
+            for (auto e = entries.begin(); e != entries.end(); ) {
+                if (e->second.data == data) {
+                    e = entries.erase(e);
+                } else {
+                    ++e;
+                }
+            }
+            it = held.erase(it);
         }
     }
 
@@ -1824,6 +1855,11 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context concurrent_stream_context;
     ggml_cuda_gdn_gather_context gdn_gather_context;
+
+    // legacy (order-free) pool for the FWHT q8 scratch blocks, which are freed in graph order, not LIFO.
+    // Declared before fwht_q8_context so it outlives the blocks held there.
+    std::unique_ptr<ggml_cuda_pool> fwht_pool;
+
     ggml_cuda_fwht_q8_context    fwht_q8_context;
     ggml_cuda_gdn_conv_context   gdn_conv_context;
 
@@ -1844,6 +1880,15 @@ struct ggml_backend_cuda_context {
     ggml_cuda_gdn_gather_context & gdn_gathers() { return gdn_gather_context; }
 
     ggml_cuda_fwht_q8_context & fwht_q8() { return fwht_q8_context; }
+
+    static std::unique_ptr<ggml_cuda_pool> new_fwht_pool(ggml_backend_cuda_context & ctx, int device);
+
+    ggml_cuda_pool & fwht_q8_pool() {
+        if (fwht_pool == nullptr) {
+            fwht_pool = new_fwht_pool(*this, device);
+        }
+        return *fwht_pool;
+    }
 
     ggml_cuda_gdn_conv_context & gdn_conv() { return gdn_conv_context; }
 
