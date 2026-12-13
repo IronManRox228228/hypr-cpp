@@ -1957,12 +1957,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
 
+    // GGML_SCHED_TIMING=<file path>: CSV dump of the timing of each split (off by default)
+    static const char * path = getenv("GGML_SCHED_TIMING");
+    static FILE * fp = nullptr;
+    static int64_t n_graphs = 0;
+    if (path != nullptr) {
+        if (fp == nullptr) {
+            fp = fopen(path, "w");
+            fprintf(fp, "graph,split,backend,n_nodes,n_tokens,first,last,n_inputs,n_hw,hw_mib,copy_us,compute_us\n");
+        }
+        n_graphs++;
+    }
+
     int prev_backend_id = -1;
 
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        int64_t t0 = 0, t1 = 0, t2 = 0;
+        int n_hw = 0;
+        size_t hw_bytes = 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2009,6 +2025,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             return true;
         };
 
+        if (path != nullptr) {
+            ggml_backend_synchronize(split_backend);
+            if (prev_backend_id >= 0) {
+                ggml_backend_synchronize(sched->backends[prev_backend_id]);
+            }
+            t0 = ggml_time_us();
+        }
+
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -2024,6 +2048,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_tensor * input = split->inputs[input_id].tensor;
             if (ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
                 ggml_backend_sched_copy_input(sched, split, input_id);
+                if (path != nullptr) {
+                    n_hw++;
+                    hw_bytes += ggml_nbytes(input);
+                }
             }
         }
 
@@ -2034,6 +2062,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_sync_trace_set_cause("sched: split input uploads");
             }
             ggml_backend_synchronize(split_backend);
+        }
+
+        if (path != nullptr) {
+            ggml_backend_synchronize(split_backend);
+            t1 = ggml_time_us();
         }
 
         if (ggml_sync_trace_on()) {
@@ -2079,12 +2112,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (path != nullptr) {
+            ggml_backend_synchronize(split_backend);
+            t2 = ggml_time_us();
+
+            const int n_tokens = split->graph.n_nodes > 0 ? (int) split->graph.nodes[split->graph.n_nodes - 1]->ne[1] : 0;
+            const char * first = split->graph.n_nodes > 0 ? ggml_get_name(split->graph.nodes[0]) : "";
+            const char * last = split->graph.n_nodes > 0 ? ggml_get_name(split->graph.nodes[split->graph.n_nodes - 1]) : "";
+            fprintf(fp, "%lld,%d,%s,%d,%d,%s,%s,%d,%d,%.1f,%lld,%lld\n",
+                (long long) n_graphs, split_id, ggml_backend_name(split_backend), split->graph.n_nodes, n_tokens,
+                first, last, split->n_inputs, n_hw, hw_bytes / 1048576.0, (long long) (t1 - t0), (long long) (t2 - t1));
+        }
+
         // record the event of this split
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (path != nullptr) {
+        fflush(fp);
     }
 
     return GGML_STATUS_SUCCESS;

@@ -7284,6 +7284,7 @@ struct ggml_cuda_op_timing {
     struct rec {
         cudaEvent_t  ev;
         const char * desc;   // nullptr: the end of a graph
+        char         name[64];
         ggml_type    type0;
         int64_t      ne00;
         int64_t      ne01;
@@ -7306,16 +7307,53 @@ struct ggml_cuda_op_timing {
     }
 
     void record(const ggml_tensor * t, cudaStream_t stream) {
-        rec r = { next_event(), ggml_op_desc(t), t->src[0] ? t->src[0]->type : GGML_TYPE_COUNT,
+        rec r = { next_event(), ggml_op_desc(t), "", t->src[0] ? t->src[0]->type : GGML_TYPE_COUNT,
                   t->src[0] ? t->src[0]->ne[0] : 0, t->src[0] ? t->src[0]->ne[1] : 0, t->ne[1], t->op == GGML_OP_MUL_MAT && t->src[0] };
+        snprintf(r.name, sizeof(r.name), "%s", ggml_get_name(t));
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
     }
 
+    // same key text as the report below: MUL_MAT with type and shape, or desc with type and cols
+    static void op_key(const rec & r, char * key, size_t n) {
+        if (r.mul_mat) {
+            snprintf(key, n, "MUL_MAT %s %lldx%lld cols=%lld", ggml_type_name(r.type0),
+                (long long) r.ne00, (long long) r.ne01, (long long) r.ne1);
+        } else {
+            snprintf(key, n, "%s%s%s cols=%lld", r.desc, r.type0 != GGML_TYPE_COUNT ? " " : "",
+                r.type0 != GGML_TYPE_COUNT ? ggml_type_name(r.type0) : "", (long long) r.ne1);
+        }
+    }
+
     void end_graph(cudaStream_t stream) {
-        rec r = { next_event(), nullptr, GGML_TYPE_COUNT, 0, 0, 0, false };
+        rec r = { next_event(), nullptr, "", GGML_TYPE_COUNT, 0, 0, 0, false };
         CUDA_CHECK(cudaEventRecord(r.ev, stream));
         recs.push_back(r);
+        static const char * csv = getenv("GGML_CUDA_OP_TIMING_CSV");
+        if (csv != nullptr) {
+            static FILE * fp = nullptr;
+            static int64_t n_calls = 0;
+            if (fp == nullptr) {
+                fp = fopen(csv, "w");
+                fprintf(fp, "call,node,name,op,ms\n");
+            }
+            CUDA_CHECK(cudaEventSynchronize(r.ev));
+            ++n_calls;
+            for (size_t k = 0; k + 1 < recs.size(); ++k) {
+                const rec & a = recs[k];
+                if (a.desc == nullptr) {
+                    continue;
+                }
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, a.ev, recs[k + 1].ev));
+                char key[160];
+                op_key(a, key, sizeof(key));
+                fprintf(fp, "%lld,%zu,%s,%s,%.4f\n", (long long) n_calls, (size_t) k, a.name, key, (double) ms);
+            }
+            recs.clear();
+            fflush(fp);
+            return;
+        }
         if (++n_graphs < 100) {
             return;
         }
@@ -7331,13 +7369,7 @@ struct ggml_cuda_op_timing {
             float ms = 0.0f;
             CUDA_CHECK(cudaEventElapsedTime(&ms, a.ev, recs[k + 1].ev));
             char key[160];
-            if (a.mul_mat) {
-                snprintf(key, sizeof(key), "MUL_MAT %s %lldx%lld cols=%lld", ggml_type_name(a.type0),
-                    (long long) a.ne00, (long long) a.ne01, (long long) a.ne1);
-            } else {
-                snprintf(key, sizeof(key), "%s%s%s cols=%lld", a.desc, a.type0 != GGML_TYPE_COUNT ? " " : "",
-                    a.type0 != GGML_TYPE_COUNT ? ggml_type_name(a.type0) : "", (long long) a.ne1);
-            }
+            op_key(a, key, sizeof(key));
             auto & s = totals[key];
             s.ms += ms;
             s.n  += 1;

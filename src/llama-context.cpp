@@ -3305,6 +3305,21 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+// LLAMA_COPY_EXPERTS_LOG=<file path>: one CSV line per host weight upload (profiling only)
+static void copy_experts_log(const ggml_tensor * src, const char * how, int64_t n_used, size_t bytes) {
+    static const char * path = getenv("LLAMA_COPY_EXPERTS_LOG");
+    static FILE * fp = nullptr;
+    if (path == nullptr) {
+        return;
+    }
+    if (fp == nullptr) {
+        fp = fopen(path, "w");
+        fprintf(fp, "name,how,n_used,n_expert,mib\n");
+    }
+    fprintf(fp, "%s,%s,%lld,%lld,%.1f\n", ggml_get_name(src), how, (long long) n_used, (long long) src->ne[2], bytes/1048576.0);
+    fflush(fp);
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
@@ -3317,15 +3332,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
     // the ids must be computed before the split starts, so only the first node of the split is considered
     if (ggml_graph_n_nodes(graph) == 0) {
+        copy_experts_log(src, "full_empty", 0, ggml_nbytes(src));
         return false;
     }
     const ggml_tensor * node = ggml_graph_node(graph, 0);
     if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        copy_experts_log(src, "full_not_first", 0, ggml_nbytes(src));
         return false;
     }
 
     // with n_copies > 1, the scheduler shares one device copy across splits, so later passes would miss experts
     if (ggml_backend_sched_get_n_copies(lctx->sched.get()) > 1) {
+        copy_experts_log(src, "full_copies", 0, ggml_nbytes(src));
         return false;
     }
 
@@ -3334,6 +3352,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int k = 0; k < GGML_MAX_SRC; k++) {
             if (other->src[k] == dst) {
                 // another reader of the same copy may need experts that node 0 does not select, so copy the whole tensor
+                copy_experts_log(src, "full_shared", 0, ggml_nbytes(src));
                 return false;
             }
         }
@@ -3362,6 +3381,12 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    size_t  log_bytes = 0;
+    int64_t log_used  = 0;
+    for (int64_t e = 0; e < n_expert; e++) {
+        log_used += st.used[e] ? 1 : 0;
     }
 
     // group consecutive experts and copy them together
@@ -3396,11 +3421,13 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         const size_t size    = (last + 1 - next)*expert_size + padding;
         if (size > 0) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            log_bytes += size;
         }
 
         first = last + 1;
     }
 
+    copy_experts_log(src, "subset", log_used, log_bytes);
     return true;
 }
 
