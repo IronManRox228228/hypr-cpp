@@ -3214,9 +3214,102 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// Per-node, per-thread timing for offline profiling.
+// Enabled by GGML_CPU_THREAD_TIMING=<path> (CSV); when unset, the only
+// cost is one cached getenv check per graph.
+static FILE * g_cpu_timing_file = NULL;
+static int    g_cpu_timing_graph = 0;
+static int64_t g_cpu_timing_t0 = 0; // thread 0 entry time of the current graph
+
+struct ggml_cpu_timing_record {
+    int node;
+    int64_t t_start;
+    int64_t t_comp;
+    int64_t t_bar;
+};
+
+struct ggml_cpu_timing_thread {
+    struct ggml_cpu_timing_record * recs;
+    int n_records;
+    int n_cap;
+    int64_t t_enter;
+};
+
+static struct ggml_cpu_timing_thread g_cpu_timing_threads[GGML_MAX_N_THREADS];
+
+static void ggml_cpu_timing_init(void) {
+    static int checked = 0;
+    if (checked) { return; }
+    checked = 1;
+
+    const char * path = getenv("GGML_CPU_THREAD_TIMING");
+    if (path == NULL) { return; }
+
+    g_cpu_timing_file = fopen(path, "a");
+    if (g_cpu_timing_file == NULL) { return; }
+
+    fprintf(g_cpu_timing_file, "graph,n_threads,thread,node,name,op,t_enter,t_start,t_comp,t_bar\n");
+}
+
+static void ggml_cpu_timing_record(struct ggml_compute_state * state, int node_n, int64_t t_start, int64_t t_comp, int64_t t_bar) {
+    struct ggml_cpu_timing_thread * t = &g_cpu_timing_threads[state->ith];
+
+    if (t->n_records == t->n_cap) {
+        t->n_cap = t->n_cap ? t->n_cap * 2 : 4096;
+        t->recs = (struct ggml_cpu_timing_record *) realloc(t->recs, t->n_cap * sizeof(struct ggml_cpu_timing_record));
+        GGML_ASSERT(t->recs != NULL);
+    }
+
+    t->recs[t->n_records].node    = node_n;
+    t->recs[t->n_records].t_start = t_start;
+    t->recs[t->n_records].t_comp  = t_comp;
+    t->recs[t->n_records].t_bar   = t_bar;
+    t->n_records++;
+}
+
+static void ggml_cpu_timing_write_graph(struct ggml_threadpool * tp) {
+    const struct ggml_cgraph * cgraph = tp->cgraph;
+    const int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+    const int64_t t0 = g_cpu_timing_t0;
+
+    for (int ith = 0; ith < n_threads; ith++) {
+        struct ggml_cpu_timing_thread * t = &g_cpu_timing_threads[ith];
+
+        // fork row: thread entry time
+        fprintf(g_cpu_timing_file, "%d,%d,%d,-1,enter,,%lld,0,0,0\n",
+                g_cpu_timing_graph, n_threads, ith, (long long)(t->t_enter - t0));
+
+        for (int i = 0; i < t->n_records; i++) {
+            const struct ggml_cpu_timing_record * r = &t->recs[i];
+            const struct ggml_tensor * node = cgraph->nodes[r->node];
+
+            fprintf(g_cpu_timing_file, "%d,%d,%d,%d,%s,%s,0,%lld,%lld,%lld\n",
+                    g_cpu_timing_graph, n_threads, ith, r->node,
+                    node->name, ggml_op_desc(node),
+                    (long long)(r->t_start - t0),
+                    (long long)(r->t_comp - t0),
+                    (long long)(r->t_bar - t0));
+        }
+    }
+
+    fflush(g_cpu_timing_file);
+    g_cpu_timing_graph++;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
+
+
+    const bool timing = g_cpu_timing_file != NULL;
+    if (timing) {
+        const int64_t t_enter = ggml_time_us();
+        if (state->ith == 0) {
+            g_cpu_timing_t0 = t_enter;
+        }
+        g_cpu_timing_threads[state->ith].t_enter = t_enter;
+        g_cpu_timing_threads[state->ith].n_records = 0;
+    }
 
     const struct ggml_cgraph * cgraph = tp->cgraph;
     const struct ggml_cplan  * cplan  = tp->cplan;
@@ -3254,6 +3347,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+        int64_t t_start = 0;
+        if (timing) {
+            t_start = ggml_time_us();
+        }
+
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
@@ -3261,6 +3359,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        int64_t t_comp = 0;
+        if (timing) {
+            t_comp = ggml_time_us();
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3272,6 +3375,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
         }
+
+        if (timing) {
+            const int64_t t_bar = (node_n + 1 < cgraph->n_nodes) ? ggml_time_us() : t_comp;
+            ggml_cpu_timing_record(state, node_n, t_start, t_comp, t_bar);
+        }
     }
 
 #ifdef GGML_USE_OPENMP
@@ -3281,6 +3389,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+    if (timing && state->ith == 0) {
+        // all threads are past the final barrier, so no lock is needed;
+        // the next graph cannot start before ggml_graph_compute returns
+        ggml_cpu_timing_write_graph(tp);
+    }
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -3506,6 +3620,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
+    ggml_cpu_timing_init(); // before the threads start, so the cached check has no race
 
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
