@@ -37,6 +37,11 @@
 #include <random>
 #include <cinttypes>
 
+// draft cache types are GGML_TYPE_COUNT when unset (resolved in common_base_params_to_speculative)
+static const char * spec_cache_type_name(ggml_type t) {
+    return t == GGML_TYPE_COUNT ? "default" : ggml_type_name(t);
+}
+
 // ARC-LAB: lab knobs from GGML_SYCL_KNOBS_FILE (lines NAME=V, re-read when the file changes) so one server can A/B
 // speculative settings: LAB_SPEC_DRAFT_N_MAX caps the MTP draft below --spec-draft-n-max, LAB_SPEC_NGRAM_START replaces
 // LLAMA_ARG_SPEC_NGRAM_ADAPT's starting length (both from the next request on). Unset = command line / env.
@@ -1091,8 +1096,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%f\n", this->params.n_max, this->params.n_min, this->params.p_min);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
                 this->params.n_gpu_layers,
-                ggml_type_name(this->params.cache_type_k),
-                ggml_type_name(this->params.cache_type_v),
+                spec_cache_type_name(this->params.cache_type_k),
+                spec_cache_type_name(this->params.cache_type_v),
                 ctx_tgt ? "yes" : "no",
                 ctx_dft ? "yes" : "no",
                 common_speculative_get_devices_str(this->params.devices).c_str());
@@ -2599,8 +2604,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         SPC_TRC("- n_max=%d, n_min=%d, p_min=%.2f, n_embd=%d, backend_sampling=%d\n", this->params.n_max, this->params.n_min, this->params.p_min, n_embd, (int) this->params.backend_sampling);
         SPC_TRC("- gpu_layers=%d, cache_k=%s, cache_v=%s, ctx_tgt=%s, ctx_dft=%s, devices=[%s]\n",
                 this->params.n_gpu_layers,
-                ggml_type_name(this->params.cache_type_k),
-                ggml_type_name(this->params.cache_type_v),
+                spec_cache_type_name(this->params.cache_type_k),
+                spec_cache_type_name(this->params.cache_type_v),
                 ctx_tgt ? "yes" : "no",
                 ctx_dft ? "yes" : "no",
                 common_speculative_get_devices_str(this->params.devices).c_str());
