@@ -3173,6 +3173,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // dense bias per head, added to the mask (in F16 for flash attention)
     auto dense_bias_mask = [&]() {
         ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, bias_table, 1, 0, 2, 3));
+        GGML_ASSERT(bias_indices->type == GGML_TYPE_I32); // I32 without flash attention, see build_inp_mem_hybrid_iswa_rel
         ggml_tensor * bias = ggml_get_rows(ctx0, table, bias_indices);
         bias = ggml_reshape_4d(ctx0, bias, q->ne[2], bias_indices->ne[0], q->ne[1], n_stream);
         bias = ggml_cont(ctx0, ggml_permute(ctx0, bias, 2, 0, 1, 3));
@@ -4498,11 +4499,14 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
 
-    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
+    // flash attention takes I16 bins, the dense path gathers the bias with ggml_get_rows, which needs I32
+    const ggml_type type_rel = cparams.flash_attn ? GGML_TYPE_I16 : GGML_TYPE_I32;
+
+    inp->self_rel_pos = ggml_new_tensor_2d(ctx0, type_rel, attn_ctx->get_base()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos);
     ggml_set_name(inp->self_rel_pos, "attn_inp_rel_pos");
 
-    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
+    inp->self_rel_pos_swa = ggml_new_tensor_2d(ctx0, type_rel, attn_ctx->get_swa()->get_n_kv(), ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos_swa);
     ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_pos_swa");
 

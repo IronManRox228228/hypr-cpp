@@ -2135,7 +2135,8 @@ void llama_kv_cache::set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch 
 }
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
-    GGML_ASSERT(dst->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type != GGML_TYPE_I16 || extent <= (uint32_t) INT16_MAX);
+    GGML_ASSERT(dst->type == GGML_TYPE_I16 || dst->type == GGML_TYPE_I32);
     const int64_t n_kv = dst->ne[0];
     std::vector<int32_t> data(n_kv * ubatch->n_tokens);
     for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
@@ -2145,7 +2146,12 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
             data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
         }
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    if (dst->type == GGML_TYPE_I16) {
+        std::vector<int16_t> data16(data.begin(), data.end());
+        ggml_backend_tensor_set(dst, data16.data(), 0, ggml_nbytes(dst));
+    } else {
+        ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::set_input_k_rot(ggml_tensor * dst) const {

@@ -718,8 +718,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_mask(
 }
 
 template<int ncols1, int nbatch_fa>
-static __device__ __forceinline__ int * flash_attn_ext_f16_tile_bins(half * const tile_mask) {
-    return (int *) (tile_mask + ncols1*(nbatch_fa + 8));
+static __device__ __forceinline__ int16_t * flash_attn_ext_f16_tile_bins(half * const tile_mask) {
+    return (int16_t *) (tile_mask + ncols1*(nbatch_fa + 8));
 }
 
 // cp.async of the bias bins of ncols1 queries x nbatch_fa keys, queries wrapped as for the mask
@@ -727,8 +727,8 @@ template<int ncols1, int nwarps, int nbatch_fa>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_bias_bins(
         const fattn_indexed_bias & bias, half * const tile_mask, const int k_VKQ_0, const int j0, const uint3 ne01) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
-    constexpr int chunks_per_row = nbatch_fa/4; // 16 byte copies
-    static_assert(nbatch_fa % 4 == 0 && warp_size % chunks_per_row == 0, "bad nbatch_fa");
+    constexpr int chunks_per_row = nbatch_fa/8; // 16 byte copies
+    static_assert(nbatch_fa % 8 == 0 && warp_size % chunks_per_row == 0, "bad nbatch_fa");
     constexpr int rows_per_warp = warp_size/chunks_per_row;
     constexpr int stride_j = nwarps*rows_per_warp;
 
@@ -743,8 +743,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_load_bias_bins(
         }
 
         const int j_vram = fastmodulo(j0 + j_sram, ne01);
-        const int i = 4*(threadIdx.x % chunks_per_row);
-        cp_async_cg_16<0>(tile_bins_32 + (j_sram*(nbatch_fa + 4) + i)*sizeof(int), bias.indices + j_vram*bias.n_keys + k_VKQ_0 + i);
+        const int i = 8*(threadIdx.x % chunks_per_row);
+        cp_async_cg_16<0>(tile_bins_32 + (j_sram*(nbatch_fa + 8) + i)*sizeof(int16_t), bias.indices + j_vram*bias.n_keys + k_VKQ_0 + i);
     }
 }
 
@@ -759,7 +759,7 @@ static __device__ __forceinline__ float flash_attn_ext_f16_add_bias(
     const int j = fastmodulo(jt*ncols1 + jc/ncols2, ne01); // query wrapped as in flash_attn_ext_f16_load_mask
     const fattn_indexed_bias bias_c = bias.for_head(0, min(jc % ncols2, c_last));
     if constexpr (nstages > 1) {
-        return bias_c.add_bin(m, j, flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask)[(jc/ncols2)*(nbatch_fa + 4) + i]);
+        return bias_c.add_bin(m, j, flash_attn_ext_f16_tile_bins<ncols1, nbatch_fa>(tile_mask)[(jc/ncols2)*(nbatch_fa + 8) + i]);
     } else {
         return bias_c.add(m, j, k_VKQ_0 + i);
     }
@@ -2306,7 +2306,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_case_impl(ggml_backend_cuda_context
     const size_t nbytes_shared_KV_2stage = nbatch_fa            *         (stride_tile_K + stride_tile_V) * sizeof(half2);
     const size_t nbytes_shared_Q         = ncols                * (DKQ/2 + 4)                             * sizeof(half2);
     const size_t nbytes_shared_mask      = ncols1               * (nbatch_fa/2 + 4)                       * sizeof(half2) +
-        (bias_indexed && nstages > 1 ? ncols1*(nbatch_fa + 4)*sizeof(int) : 0); // bias bins staged after the mask
+        (bias_indexed && nstages > 1 ? ncols1*(nbatch_fa + 8)*sizeof(int16_t) : 0); // bias bins staged after the mask
     const size_t nbytes_shared_combine   = nwarps*cols_per_warp * (nbatch_combine + 4)                    * sizeof(half2);
 
     const size_t nbytes_shared_KV = nstages <= 1 ? nbytes_shared_KV_1stage : nbytes_shared_KV_2stage;

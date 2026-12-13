@@ -5725,7 +5725,7 @@ bool ggml_validate_flash_attn_ext_indexed_bias(const struct ggml_tensor * a) {
         (!rows || (rows->type == GGML_TYPE_I32 && ggml_is_contiguous(rows) && ggml_is_matrix(rows) && rows->ne[1] == q->ne[3])) &&
         table->type == GGML_TYPE_F32 && ggml_is_contiguous(table) && table->ne[0] > 0 && table->ne[1] == q->ne[2] &&
         (q->ne[1] == 0 || q->ne[3] <= INT64_MAX/q->ne[1]) && table->ne[2] == q->ne[1]*q->ne[3] && table->ne[3] == 1 &&
-        indices->type == GGML_TYPE_I32 && ggml_is_contiguous(indices) && ggml_is_matrix(indices) &&
+        indices->type == GGML_TYPE_I16 && ggml_is_contiguous(indices) && ggml_is_matrix(indices) &&
         indices->ne[0] == mask->ne[0] && indices->ne[1] == table->ne[2];
 }
 

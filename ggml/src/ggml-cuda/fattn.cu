@@ -228,7 +228,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
     }
 
     // on Ampere and newer the bias bins are staged in shared memory with 16 byte copies
-    if (bias_idxs && ((uintptr_t) bias_idxs->data) % 16 != 0) {
+    if (bias_idxs && (((uintptr_t) bias_idxs->data) % 16 != 0 || bias_idxs->nb[1] % 16 != 0)) {
         use_gqa_opt = false;
     }
 

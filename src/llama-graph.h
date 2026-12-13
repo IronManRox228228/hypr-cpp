@@ -857,8 +857,8 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the token to the cell, extent for the empty, future and more distant cells
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+    ggml_tensor * self_rel_pos     = nullptr; // I16 with flash attention, else I32 [n_kv,     n_batch]
+    ggml_tensor * self_rel_pos_swa = nullptr; // I16 with flash attention, else I32 [n_kv_swa, n_batch]
 
     const uint32_t extent;
     const uint32_t extent_swa;
@@ -1423,7 +1423,7 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * bias_table = nullptr,   // [n_bins, n_head_q, n_tokens]
-            ggml_tensor * bias_indices = nullptr) const; // I32 [n_kv, n_tokens]
+            ggml_tensor * bias_indices = nullptr) const; // I16 (flash attention) or I32 [n_kv, n_tokens]
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 

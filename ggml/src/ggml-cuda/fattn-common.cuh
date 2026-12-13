@@ -23,7 +23,7 @@
 
 struct fattn_indexed_bias {
     const float   * table;
-    const int32_t * indices;
+    const int16_t * indices;
     int64_t n_bins;
     int64_t n_keys;
     int64_t query_stride;
@@ -2066,7 +2066,7 @@ void launch_fattn(
         mask ? int64_t(mask->nb[2] / sizeof(half)) : 0,
         mask ? int64_t(mask->nb[3] / sizeof(half)) : 0,
         fattn_indexed_bias{has_bias ? (const float   *) bias_table->data : nullptr,
-                           has_bias ? (const int32_t *) bias_indices->data : nullptr,
+                           has_bias ? (const int16_t *) bias_indices->data : nullptr,
                            has_bias ? bias_table->ne[0] : 0,
                            has_bias ? bias_indices->ne[0] : 0,
                            has_bias ? bias_table->ne[0]*bias_table->ne[1] : 0}

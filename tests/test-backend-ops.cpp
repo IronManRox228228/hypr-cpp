@@ -10574,7 +10574,7 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
         ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
         ggml_set_name(table, "table");
 
-        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_tensor * indices = ggml_new_tensor_2d(ctx, GGML_TYPE_I16, kv, nb*n_stream);
         ggml_set_name(indices, "indices");
 
         // no K/V row lists in this tree, kv_rows is always false
@@ -10629,12 +10629,12 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
                 ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
                 ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
             } else if (strcmp(t->name, "indices") == 0) {
-                std::vector<int32_t> idx(ggml_nelements(t));
+                std::vector<int16_t> idx(ggml_nelements(t));
                 std::uniform_int_distribution<int32_t> dis(0, n_bins - 1);
                 for (auto & i : idx) {
-                    i = dis(gen);
+                    i = (int16_t) dis(gen);
                 }
-                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int32_t));
+                ggml_backend_tensor_set(t, idx.data(), 0, idx.size()*sizeof(int16_t));
             } else if (strcmp(t->name, "table") == 0) {
                 init_tensor_uniform(t, -4.0f, 4.0f);
             } else if (strcmp(t->name, "s") == 0) {
