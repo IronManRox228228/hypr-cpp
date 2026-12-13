@@ -4147,8 +4147,19 @@ common_params common_base_params_to_speculative(const common_params & params) {
         }
     }
 
-    result.cache_type_k  = params_spec.cache_type_k;
-    result.cache_type_v  = params_spec.cache_type_v;
+    // result already holds the target's types: an unset draft type keeps them for MTP (same head geometry)
+    // and falls back to f16 for a separate draft model
+    if (params_spec.cache_type_k != GGML_TYPE_COUNT) {
+        result.cache_type_k = params_spec.cache_type_k;
+    } else if (has_draft) {
+        result.cache_type_k = GGML_TYPE_F16;
+    }
+
+    if (params_spec.cache_type_v != GGML_TYPE_COUNT) {
+        result.cache_type_v = params_spec.cache_type_v;
+    } else if (has_draft) {
+        result.cache_type_v = GGML_TYPE_F16;
+    }
 
     // ARC-LAB: the draft context inherits the target's physical batch (2048 on the Arc server = a 784 MiB compute
     // buffer for an MTP layer that drafts 1-3 tokens); its prompt catch-up already runs in n_ubatch chunks.

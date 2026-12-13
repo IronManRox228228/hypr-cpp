@@ -364,8 +364,9 @@ struct common_params_speculative_draft {
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
 
-    ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
-    ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
+    // unset = MTP inherits the target's type, a separate draft model uses f16
+    ggml_type cache_type_k = GGML_TYPE_COUNT; // KV cache data type for the K
+    ggml_type cache_type_v = GGML_TYPE_COUNT; // KV cache data type for the V
 
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
