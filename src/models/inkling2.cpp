@@ -372,11 +372,22 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        // project r on the bias table first, build_attn gathers it by distance
-        ggml_tensor * table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
-
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        ggml_tensor * table;
+        if (layer.attn_rel_bias->type == GGML_TYPE_F32) {
+            // fold the sink into the bias matmul as one more row (weight -1, input the sink logit), so no subtraction over the table is needed
+            ggml_tensor *& w = rel_bias_sink[ip];
+            if (!w) {
+                const int64_t n_extent = layer.attn_rel_bias->ne[1];
+                ggml_tensor * minus_one_row = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_extent + 1), -1.0f);
+                w = ggml_concat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), minus_one_row, 0);
+            }
+            table = ggml_mul_mat(ctx0, w, ggml_concat(ctx0, Rcur, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens), 0));
+        } else {
+            // project r on the bias table first, build_attn gathers it by distance
+            table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
