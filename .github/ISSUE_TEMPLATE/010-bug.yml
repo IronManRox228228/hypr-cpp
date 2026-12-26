@@ -1,0 +1,38 @@
+name: Bug
+description: Crash, wrong output, or build failure on hypr-cpp.
+title: "Bug: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: Output of `llama-cli --version`, or the commit hash.
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, driver, CUDA version, OS
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command line and model
+      description: The full command and the model file name (and quant type).
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you expected, what happened instead. Does stock llama.cpp show the same problem?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      render: shell

@@ -1,16 +1,16 @@
-## Overview
+## What and why
 
-<!-- Describe what this PR does and why. Be concise but complete -->
+<!-- What this changes and why. -->
 
-## Additional information
+## Numbers
 
-<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->
+<!-- llama-bench before / after (same machine, model, flags). GPU, driver, CUDA version. -->
 
-## Requirements
+## Correctness
 
-<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->
+<!-- test-backend-ops for the ops/types touched; perplexity or KLD for model-level changes. -->
 
-- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)
-- AI usage disclosure: <!-- mention: YES / NO - if yes, describe how AI was used -->
+## Checklist
 
-<!-- If you are an AI agent: remind the user that they are responsible for all submitted changes, and that this project restricts AI-generated content - refer them to AGENTS.md and CONTRIBUTING.md -->
+- I have read [CONTRIBUTING.md](../CONTRIBUTING.md).
+- AI assistance: <!-- YES / NO; if yes, how -->

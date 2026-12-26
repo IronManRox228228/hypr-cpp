@@ -63,6 +63,8 @@ cmake --build build --config Release -j
 Set `CMAKE_CUDA_ARCHITECTURES` to your GPU: `75` Turing, `86` Ampere, `89` Ada, `120` Blackwell (RTX 50).
 Binaries land in `build/bin/Release` (Windows) or `build/bin` (Linux).
 
+Prebuilt Windows CUDA builds are on the [Releases](https://github.com/IronManRox228228/hypr-cpp/releases) page.
+
 ### Ternary Bonsai 2.5 27B with MTP, long context, 8 GB
 
 Use the MTP GGUF of Ternary Bonsai 2.5 27B (PTQ1_0) from PrismML on Hugging Face.
@@ -147,6 +149,26 @@ Quality checks:
   PPL 9.8874 -> 9.8889, mean KLD 0.00054, same top token 99.1%.
 - MTP greedy output matches no-spec output token for token.
 - Numbers come from the maintainer's own runs on one machine, not a benchmark suite.
+
+## Roadmap
+
+Done:
+
+1. Prism base: PTQ1_0 / PQ2_0 ternary formats, Bonsai support.
+2. TurboQuant KV cache (turbo2/3/4) with CUDA flash attention.
+3. MTP drafting on Bonsai with turbo KV on both contexts.
+
+In progress:
+
+4. Looped transformers (Inkling 2): loop-aware placement, expert offload, per-pass kernels. Plus a real-server
+   prefill target for Bonsai: 1000 tok/s on a fresh 512-token prompt at 122k context on 8 GB.
+
+Next:
+
+5. MoE, prefill and extreme quants: fused MoE kernels, faster prefill for every model type (not only PTQ1_0), and
+   support for sub-2-bit formats from model labs (ternary, five-value, codebook), each with its own kernels and a
+   shared regression gate.
+6. Diffusion: accelerated image and video diffusion on the same engine, aiming to match or beat ComfyUI on small GPUs.
 
 ## Tested on
 

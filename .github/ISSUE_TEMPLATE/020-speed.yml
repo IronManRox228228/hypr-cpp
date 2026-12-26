@@ -1,0 +1,23 @@
+name: Speed report
+description: Speed or VRAM numbers from your GPU, good or bad.
+title: "Speed: "
+labels: ["speed"]
+body:
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU, driver, CUDA version, OS
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: llama-bench output
+      description: hypr-cpp and, if you can, stock llama.cpp on the same model and flags.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
