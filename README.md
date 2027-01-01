@@ -13,6 +13,8 @@ A speed-focused fork of llama.cpp for small NVIDIA GPUs. Built on PrismML's `pri
 MTP drafting and looped-transformer work on top. The target is a single 8 GB laptop GPU running models that should
 not fit on it.
 
+On an Android phone? See its sibling, [hypr-mobile](https://github.com/IronManRox228228/hypr-mobile), a speed-focused fork of LiteRT-LM.
+
 Not affiliated with upstream llama.cpp or PrismML.
 
 ## How fast
